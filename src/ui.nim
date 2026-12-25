@@ -1,7 +1,7 @@
 ## Minimal single-bar chromeless Spacefall HUD (Icon + Textbox + Mic) with custom GDI+
 ## rounded tabbed drawer: ( Activity ) ( Settings ) — 100% pure Nim + Native Win32 API.
 import std/[locks, math, strutils, atomics, times, os]
-import winapi, config, gcloud_auth, screen_capture, audio, gemini_live, annotations
+import winapi, config, gcloud_auth, screen_capture, audio, automation, gemini_live, annotations
 
 const
   WindowClassName = "SpacefallChromelessHUD"
@@ -825,7 +825,7 @@ proc selectWatchMonitor*(app: AppUi, idx: int) =
   if app.monitors.len == 0: return
   let clamped = ((idx mod app.monitors.len) + app.monitors.len) mod app.monitors.len
   app.watchMonitor = app.monitors[clamped]
-  app.client.autoState.targetMonitor = app.watchMonitor.bounds
+  app.client.autoState.setTargetMonitor(app.watchMonitor.bounds)
   if app.annotMgr != nil:
     app.annotMgr.setMonitorRect(app.watchMonitor.bounds)
   app.cfg.watchMonitor = if app.watchMonitor.isPrimary: "primary" else: "secondary"
@@ -2021,7 +2021,7 @@ proc wndProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM): LRESULT {.s
 # ---- Entrypoint Runner ----
 
 proc runSpacefallUi*() =
-  discard SetProcessDPIAware()
+  enablePerMonitorDpiAwareness()
 
   let app = AppUi()
   gApp = app

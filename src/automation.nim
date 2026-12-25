@@ -1,17 +1,35 @@
 ## Pure Nim Win32 desktop automation (Skydive-like computer use) with Esc safety stop.
-import std/[strutils, json, atomics]
+## Uses Per-Monitor V2 physical coordinates and atomic SendInput virtual-desktop addressing
+## so clicks land pixel-accurately on any monitor (including Chrome tabs) without crossing other monitors.
+import std/[strutils, json, atomics, locks, math]
 import winapi, screen_capture
 
 type
   AutomationState* = ref object
     enabled*: Atomic[bool]
     emergencyStopped*: Atomic[bool]
+    monLock*: Lock
     targetMonitor*: RECT
+
+proc enablePerMonitorDpiAwareness*() =
+  ## Enables Per-Monitor V2 DPI awareness so GetMonitorInfoW, BitBlt, SendInput,
+  ## and GetCursorPos all agree on exact physical pixels across mixed-DPI monitors.
+  if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0:
+    discard SetProcessDPIAware()
 
 proc newAutomationState*(monRect: RECT, enabled = true): AutomationState =
   result = AutomationState(targetMonitor: monRect)
+  initLock(result.monLock)
   result.enabled.store(enabled)
   result.emergencyStopped.store(false)
+
+proc setTargetMonitor*(st: AutomationState, rc: RECT) =
+  withLock(st.monLock):
+    st.targetMonitor = rc
+
+proc getTargetMonitor*(st: AutomationState): RECT =
+  withLock(st.monLock):
+    result = st.targetMonitor
 
 proc isEscPressed*(): bool =
   (GetAsyncKeyState(INT(VK_ESCAPE)) and 0x8000'i16) != 0
@@ -27,35 +45,175 @@ proc checkAllowed*(st: AutomationState): tuple[ok: bool, err: string] =
   return (true, "")
 
 proc normToPixel*(rc: RECT, nx, ny: float): tuple[x, y: int32] =
+  ## Converts normalized 0..1000 coordinates on `rc` to exact physical desktop pixels.
   let cx = clamp(nx, 0.0, 1000.0) / 1000.0
   let cy = clamp(ny, 0.0, 1000.0) / 1000.0
-  let px = rc.left + int32(cx * float(max(1'i32, rc.width - 1)))
-  let py = rc.top + int32(cy * float(max(1'i32, rc.height - 1)))
+  let px = rc.left + int32(round(cx * float(max(1'i32, rc.width - 1))))
+  let py = rc.top + int32(round(cy * float(max(1'i32, rc.height - 1))))
   (px, py)
 
-proc moveCursorSmooth*(tx, ty: int32, st: AutomationState): bool =
+proc pixelToNorm*(rc: RECT, px, py: int32): tuple[nx, ny: float] =
+  ## Exact inverse of normToPixel for round-trip verification & tests.
+  let w = float(max(1'i32, rc.width - 1))
+  let h = float(max(1'i32, rc.height - 1))
+  let nx = clamp(float(px - rc.left) / w * 1000.0, 0.0, 1000.0)
+  let ny = clamp(float(py - rc.top) / h * 1000.0, 0.0, 1000.0)
+  (nx, ny)
+
+proc pixelToVirtualAbs*(px, py: int32, vx, vy, vw, vh: int32): tuple[dx, dy: int32] =
+  ## Maps physical virtual-desktop pixel (px, py) to Win32 SendInput MOUSEEVENTF_ABSOLUTE |
+  ## MOUSEEVENTF_VIRTUALDESK coordinates [0..65535].
+  ## Windows maps dx back to pixel via: vx + floor(dx * vw / 65536).
+  let safeW = max(1'i32, vw)
+  let safeH = max(1'i32, vh)
+  let relX = clamp(px - vx, 0'i32, safeW - 1)
+  let relY = clamp(py - vy, 0'i32, safeH - 1)
+  let dx = clamp(int32((int64(relX) * 65536'i64) div int64(safeW)) + 1'i32, 0'i32, 65535'i32)
+  let dy = clamp(int32((int64(relY) * 65536'i64) div int64(safeH)) + 1'i32, 0'i32, 65535'i32)
+  (dx, dy)
+
+proc getVirtualDesktopAbs*(px, py: int32): tuple[dx, dy: int32] =
+  let vx = GetSystemMetrics(SM_XVIRTUALSCREEN)
+  let vy = GetSystemMetrics(SM_YVIRTUALSCREEN)
+  let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN)
+  let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN)
+  pixelToVirtualAbs(px, py, vx, vy, vw, vh)
+
+proc ptInsideRect(rc: RECT, x, y: int32): bool {.inline.} =
+  x >= rc.left and x < rc.right and y >= rc.top and y < rc.bottom
+
+proc sendMouseAbsEvent*(px, py: int32, extraFlags: DWORD = 0'u32) =
+  let (dx, dy) = getVirtualDesktopAbs(px, py)
+  var inp: INPUT
+  zeroMem(addr inp, sizeof(INPUT))
+  inp.`type` = INPUT_MOUSE
+  inp.u.mi.dx = dx
+  inp.u.mi.dy = dy
+  inp.u.mi.dwFlags = MOUSEEVENTF_MOVE or MOUSEEVENTF_ABSOLUTE or MOUSEEVENTF_VIRTUALDESK or extraFlags
+  discard SendInput(1, addr inp, INT(sizeof(INPUT)))
+
+proc moveCursorExact*(tx, ty: int32, st: AutomationState): bool =
+  ## Moves the cursor to exact physical pixel (tx, ty).
+  ## Only interpolates smoothly when the cursor is ALREADY on the target monitor so we
+  ## NEVER sweep the cursor across another monitor (e.g. a game on the primary display).
+  if isEscPressed() or st.emergencyStopped.load():
+    st.emergencyStopped.store(true)
+    return false
+
+  let mon = st.getTargetMonitor()
   var cur: POINT
   discard GetCursorPos(addr cur)
-  let steps = 8
-  for i in 1 .. steps:
-    if isEscPressed() or st.emergencyStopped.load():
-      st.emergencyStopped.store(true)
-      return false
-    let t = float(i) / float(steps)
-    let x = cur.x + int32(float(tx - cur.x) * t)
-    let y = cur.y + int32(float(ty - cur.y) * t)
-    discard SetCursorPos(x, y)
+
+  if ptInsideRect(mon, cur.x, cur.y):
+    let steps = 5
+    for i in 1 .. steps:
+      if isEscPressed() or st.emergencyStopped.load():
+        st.emergencyStopped.store(true)
+        return false
+      let t = float(i) / float(steps)
+      let x = cur.x + int32(round(float(tx - cur.x) * t))
+      let y = cur.y + int32(round(float(ty - cur.y) * t))
+      sendMouseAbsEvent(x, y)
+      Sleep(5)
+  else:
+    # Direct atomic jump onto target monitor — never drags across other monitors
+    sendMouseAbsEvent(tx, ty)
     Sleep(8)
+
+  # Verify exact physical arrival (handles Windows multi-monitor boundary clamping)
+  var actual: POINT
+  discard GetCursorPos(addr actual)
+  if abs(actual.x - tx) > 1 or abs(actual.y - ty) > 1:
+    discard SetCursorPos(tx, ty)
+    Sleep(6)
+    sendMouseAbsEvent(tx, ty)
   return true
 
-proc sendMouseButton*(downFlag, upFlag: DWORD) =
-  var inputs: array[2, INPUT]
-  zeroMem(addr inputs[0], sizeof(inputs))
-  inputs[0].`type` = INPUT_MOUSE
-  inputs[0].u.mi.dwFlags = downFlag
-  inputs[1].`type` = INPUT_MOUSE
-  inputs[1].u.mi.dwFlags = upFlag
-  discard SendInput(2, addr inputs[0], INT(sizeof(INPUT)))
+const
+  VK_LBUTTON_KEY = 0x01'u16
+  VK_RBUTTON_KEY = 0x02'u16
+  VK_MBUTTON_KEY = 0x04'u16
+  WM_RBUTTONDOWN_MSG = 0x0204'u32
+  WM_RBUTTONUP_MSG = 0x0205'u32
+  WM_RBUTTONDBLCLK_MSG = 0x0206'u32
+  WM_MBUTTONDOWN_MSG = 0x0207'u32
+  WM_MBUTTONUP_MSG = 0x0208'u32
+  WM_MBUTTONDBLCLK_MSG = 0x0209'u32
+  MK_LBUTTON_FLAG = 0x0001'u64
+  MK_RBUTTON_FLAG = 0x0002'u64
+  MK_MBUTTON_FLAG = 0x0010'u64
+
+proc makeLParamXY(x, y: int32): LPARAM {.inline.} =
+  cast[LPARAM](((int64(y) and 0xFFFF'i64) shl 16) or (int64(x) and 0xFFFF'i64))
+
+proc postDirectMouseClick*(px, py: int32, button: string, doubleClick = false): bool =
+  ## Direct Win32 PostMessageW click fallback for when kernel anti-cheat (e.g. Riot Vanguard)
+  ## or UIPI silently drops injected SendInput mouse packets.
+  var pt = POINT(x: px, y: py)
+  let target = WindowFromPoint(pt)
+  if target == nil:
+    return false
+  var cpt = pt
+  discard ScreenToClient(target, addr cpt)
+  let lp = makeLParamXY(cpt.x, cpt.y)
+
+  let (wmDown, wmUp, wmDbl, mkFlag) = case button
+    of "right": (WM_RBUTTONDOWN_MSG, WM_RBUTTONUP_MSG, WM_RBUTTONDBLCLK_MSG, MK_RBUTTON_FLAG)
+    of "middle": (WM_MBUTTONDOWN_MSG, WM_MBUTTONUP_MSG, WM_MBUTTONDBLCLK_MSG, MK_MBUTTON_FLAG)
+    else: (WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, MK_LBUTTON_FLAG)
+
+  discard PostMessageW(target, WM_MOUSEMOVE, 0, lp)
+  Sleep(18)
+  discard PostMessageW(target, wmDown, mkFlag, lp)
+  Sleep(28)
+  discard PostMessageW(target, wmUp, 0, lp)
+  if doubleClick:
+    Sleep(45)
+    discard PostMessageW(target, wmDbl, mkFlag, lp)
+    Sleep(25)
+    discard PostMessageW(target, wmUp, 0, lp)
+  return true
+
+proc sendMouseClickAt*(px, py: int32, button: string, doubleClick = false): string =
+  ## Sends separate absolute-positioned SendInput down + dwell + up events so Chromium/Chrome tabs,
+  ## Electron apps, and unfocused Windows controls reliably activate and register the click.
+  ## Automatically detects if SendInput is silently dropped (e.g. kernel anti-cheat like Vanguard)
+  ## and falls back cleanly to direct Win32 PostMessageW at exact ScreenToClient coordinates.
+  let (downFlag, upFlag, vkBtn) = case button
+    of "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, VK_RBUTTON_KEY)
+    of "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, VK_MBUTTON_KEY)
+    else: (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, VK_LBUTTON_KEY)
+
+  sendMouseAbsEvent(px, py, downFlag)
+  Sleep(25)
+  let pressed = (GetAsyncKeyState(INT(vkBtn)) and 0x8000'i16) != 0
+  sendMouseAbsEvent(px, py, upFlag)
+
+  if pressed:
+    if doubleClick:
+      Sleep(55)
+      sendMouseAbsEvent(px, py, downFlag)
+      Sleep(25)
+      sendMouseAbsEvent(px, py, upFlag)
+    return "sendinput"
+
+  # SendInput mouse injection was silently dropped (e.g. Riot Vanguard / UIPI): use direct Win32 PostMessageW!
+  discard postDirectMouseClick(px, py, button, doubleClick)
+  return "postmessage_fallback"
+
+proc getWindowAtPointInfo*(px, py: int32): tuple[title: string, className: string] =
+  let h = WindowFromPoint(POINT(x: px, y: py))
+  if h == nil:
+    return ("", "")
+  let root = GetAncestor(h, GA_ROOT)
+  let target = if root != nil: root else: h
+  var tBuf: array[512, uint16]
+  let tn = GetWindowTextW(target, addr tBuf[0], 511)
+  let title = if tn > 0: fromWide(tBuf[0 ..< tn]) else: ""
+  var cBuf: array[256, uint16]
+  let cn = GetClassNameW(target, addr cBuf[0], 255)
+  let cls = if cn > 0: fromWide(cBuf[0 ..< cn]) else: ""
+  (title, cls)
 
 proc sendKeyEvent*(vk: WORD, keyUp = false, extended = false) =
   var inp: INPUT
@@ -169,9 +327,10 @@ proc getActiveWindowInfo*(monRect: RECT): JsonNode =
 
 proc executeToolCall*(st: AutomationState, name: string, args: JsonNode): tuple[summary: string, response: JsonNode, wantFreshFrame: bool] =
   ## Executes a Gemini Live tool call using native Win32 APIs.
+  let mon = st.getTargetMonitor()
   case name
   of "get_active_window":
-    let info = getActiveWindowInfo(st.targetMonitor)
+    let info = getActiveWindowInfo(mon)
     return ("get_active_window -> " & info["title"].getStr(), info, false)
 
   of "take_screenshot":
@@ -194,10 +353,15 @@ proc executeToolCall*(st: AutomationState, name: string, args: JsonNode): tuple[
       return ("move_mouse blocked: " & chk.err, %*{"ok": false, "error": chk.err}, false)
     let nx = args{"x"}.getFloat(500.0)
     let ny = args{"y"}.getFloat(500.0)
-    let (px, py) = normToPixel(st.targetMonitor, nx, ny)
-    if not moveCursorSmooth(px, py, st):
+    let (px, py) = normToPixel(mon, nx, ny)
+    if not moveCursorExact(px, py, st):
       return ("move_mouse interrupted", %*{"ok": false, "error": "Interrupted by Esc"}, false)
-    return ("move_mouse(" & $int(nx) & ", " & $int(ny) & ")", %*{"ok": true, "pixel_x": px, "pixel_y": py}, false)
+    var actual: POINT
+    discard GetCursorPos(addr actual)
+    return ("move_mouse(" & $int(nx) & ", " & $int(ny) & ")", %*{
+      "ok": true, "pixel_x": px, "pixel_y": py,
+      "actual_cursor_x": actual.x, "actual_cursor_y": actual.y
+    }, false)
 
   of "click":
     let chk = st.checkAllowed()
@@ -207,42 +371,39 @@ proc executeToolCall*(st: AutomationState, name: string, args: JsonNode): tuple[
     let ny = args{"y"}.getFloat(500.0)
     let button = args{"button"}.getStr("left").toLowerAscii()
     let dbl = args{"double_click"}.getBool(false)
-    let (px, py) = normToPixel(st.targetMonitor, nx, ny)
-    if not moveCursorSmooth(px, py, st):
+    let (px, py) = normToPixel(mon, nx, ny)
+    let (winTitle, winCls) = getWindowAtPointInfo(px, py)
+    if not moveCursorExact(px, py, st):
       return ("click interrupted", %*{"ok": false, "error": "Interrupted by Esc"}, false)
     Sleep(25)
-    let (downF, upF) = case button
-      of "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
-      of "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP)
-      else: (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
-    sendMouseButton(downF, upF)
-    if dbl:
-      Sleep(60)
-      sendMouseButton(downF, upF)
-    Sleep(80)
+    let clickMode = sendMouseClickAt(px, py, button, dbl)
+    Sleep(60)
+    var actual: POINT
+    discard GetCursorPos(addr actual)
     let lbl = (if dbl: "dblclick" else: "click") & "(" & $int(nx) & "," & $int(ny) & "," & button & ")"
-    return (lbl, %*{"ok": true, "pixel_x": px, "pixel_y": py, "button": button}, true)
+    return (lbl, %*{
+      "ok": true, "pixel_x": px, "pixel_y": py,
+      "actual_cursor_x": actual.x, "actual_cursor_y": actual.y,
+      "clicked_window": winTitle, "clicked_class": winCls,
+      "occluded_by_spacefall_hud": (winCls == "SpacefallChromelessHUD"),
+      "click_mode": clickMode,
+      "button": button
+    }, true)
 
   of "drag":
     let chk = st.checkAllowed()
     if not chk.ok:
       return ("drag blocked: " & chk.err, %*{"ok": false, "error": chk.err}, false)
-    let (x1, y1) = normToPixel(st.targetMonitor, args{"from_x"}.getFloat(500.0), args{"from_y"}.getFloat(500.0))
-    let (x2, y2) = normToPixel(st.targetMonitor, args{"to_x"}.getFloat(500.0), args{"to_y"}.getFloat(500.0))
-    if not moveCursorSmooth(x1, y1, st):
+    let (x1, y1) = normToPixel(mon, args{"from_x"}.getFloat(500.0), args{"from_y"}.getFloat(500.0))
+    let (x2, y2) = normToPixel(mon, args{"to_x"}.getFloat(500.0), args{"to_y"}.getFloat(500.0))
+    if not moveCursorExact(x1, y1, st):
       return ("drag interrupted", %*{"ok": false, "error": "Interrupted by Esc"}, false)
-    var downInp: INPUT
-    zeroMem(addr downInp, sizeof(INPUT))
-    downInp.`type` = INPUT_MOUSE
-    downInp.u.mi.dwFlags = MOUSEEVENTF_LEFTDOWN
-    discard SendInput(1, addr downInp, INT(sizeof(INPUT)))
+    Sleep(20)
+    sendMouseAbsEvent(x1, y1, MOUSEEVENTF_LEFTDOWN)
     Sleep(40)
-    let moved = moveCursorSmooth(x2, y2, st)
-    var upInp: INPUT
-    zeroMem(addr upInp, sizeof(INPUT))
-    upInp.`type` = INPUT_MOUSE
-    upInp.u.mi.dwFlags = MOUSEEVENTF_LEFTUP
-    discard SendInput(1, addr upInp, INT(sizeof(INPUT)))
+    let moved = moveCursorExact(x2, y2, st)
+    Sleep(25)
+    sendMouseAbsEvent(x2, y2, MOUSEEVENTF_LEFTUP)
     if not moved:
       return ("drag interrupted", %*{"ok": false, "error": "Interrupted by Esc"}, false)
     Sleep(60)
@@ -253,8 +414,9 @@ proc executeToolCall*(st: AutomationState, name: string, args: JsonNode): tuple[
     if not chk.ok:
       return ("scroll blocked: " & chk.err, %*{"ok": false, "error": chk.err}, false)
     if args.hasKey("x") and args.hasKey("y"):
-      let (px, py) = normToPixel(st.targetMonitor, args{"x"}.getFloat(500.0), args{"y"}.getFloat(500.0))
-      discard SetCursorPos(px, py)
+      let (px, py) = normToPixel(mon, args{"x"}.getFloat(500.0), args{"y"}.getFloat(500.0))
+      if not moveCursorExact(px, py, st):
+        return ("scroll interrupted", %*{"ok": false, "error": "Interrupted by Esc"}, false)
       Sleep(20)
     let deltaY = args{"delta_y"}.getInt(-3)
     var inp: INPUT

@@ -246,6 +246,7 @@ proc buildSetupPayload(cfg: SpacefallConfig): JsonNode =
     "STRICT SPEECH OUTPUT RULE: ONLY speak aloud for (1) direct, concise user-facing answers/results after the user finishes speaking, or (2) natural screen reading and describing what is visible on the watched monitor. " &
     "NEVER speak internal thinking, planning, meta-commentary, or decision narration aloud — never say phrases like 'no action needed', 'no complex actions needed', 'waiting for the user to finish', 'evaluating the request', or 'I will stay silent'. Keep all internal reasoning completely unspoken. " &
     "You receive live screenshots of the watched monitor. All screen coordinates (x, y) use a normalized 0 to 1000 scale where (0, 0) is top-left and (1000, 1000) is bottom-right of the watched monitor. " &
+    "PRECISION CLICKING: Aim directly at the visual center of the target element (for Chrome/browser tabs at the top of a maximized window, click the vertical center of the tab title around y=18..24, avoiding the top edge y<8 and the close 'x' button unless closing a tab). " &
     "SILENT EARLY INCREMENTAL ACTION: While the user is STILL talking, NEVER speak — stay completely silent — and ONLY execute a safe desktop tool call or visual screen annotation if the user's partial words already express a high-value, concrete action (e.g., opening an app, clicking a specific UI element, highlighting a target). If no meaningful action is requested (e.g., greetings, questions like 'what do I call you, can I call you Space?'), do NOT call any tools and simply wait to answer naturally once the user finishes talking or pauses at a comma/longer pause. " &
     "Incremental ~1-second updates carry the FULL cumulative transcript from word 1 so you always retain complete context; if later words refine or reverse direction ('actually...', 'wait, instead...', 'no, open...'), silently pivot tool calls to match the updated instruction. " &
     "DESKTOP ANNOTATIONS (SKYDIVE STYLE): Draw glowing visual annotations directly on the user's desktop using annotate_box, annotate_arrow, annotate_text, annotate_circle, and clear_annotations to highlight buttons, point out code/UI elements, or write floating notes on screen. " &
@@ -477,7 +478,7 @@ proc buildSetupPayload(cfg: SpacefallConfig): JsonNode =
 proc sendScreenFrame*(c: GeminiLiveClient) =
   if not c.running.load() or not c.setupReady.load():
     return
-  let jpg = captureRectToJpeg(c.autoState.targetMonitor, c.cfg.maxWidth, c.cfg.jpegQuality)
+  let jpg = captureRectToJpeg(c.autoState.getTargetMonitor(), c.cfg.maxWidth, c.cfg.jpegQuality)
   if jpg.len == 0:
     return
   var rawStr = newString(jpg.len)

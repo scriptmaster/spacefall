@@ -547,6 +547,9 @@ const
   VK_LWIN* = 0x5B'u16
   VK_F1* = 0x70'u16
 
+  GA_ROOT* = 2'u32
+  DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2* = cast[HANDLE](-4)
+
   # SendInput flags
   INPUT_MOUSE* = 0'u32
   INPUT_KEYBOARD* = 1'u32
@@ -716,6 +719,10 @@ proc GetLocalTime*(lpSystemTime: ptr SYSTEMTIME) {.dynlib: "kernel32.dll", impor
 
 # ---- user32.dll ----
 proc SetProcessDPIAware*(): BOOL {.dynlib: "user32.dll", importc.}
+proc SetProcessDpiAwarenessContext*(value: HANDLE): BOOL {.dynlib: "user32.dll", importc.}
+proc WindowFromPoint*(Point: POINT): HWND {.dynlib: "user32.dll", importc.}
+proc GetAncestor*(hwnd: HWND, gaFlags: UINT): HWND {.dynlib: "user32.dll", importc.}
+proc GetClassNameW*(hWnd: HWND, lpClassName: PWSTR, nMaxCount: INT): INT {.dynlib: "user32.dll", importc.}
 proc RegisterClassExW*(lpwcx: ptr WNDCLASSEXW): ATOM {.dynlib: "user32.dll", importc.}
 proc CreateWindowExW*(dwExStyle: DWORD, lpClassName: PCWSTR, lpWindowName: PCWSTR,
   dwStyle: DWORD, X, Y, nWidth, nHeight: INT, hWndParent: HWND, hMenu: HMENU,
