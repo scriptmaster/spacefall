@@ -26,6 +26,7 @@ const
   MenuVision = 1003'u64
   MenuControl = 1004'u64
   MenuIdleSpeak = 1005'u64
+  MenuEarlyAction = 1014'u64
   MenuWatchMonBase = 2000'u64
   MenuMicDefault = 2999'u64
   MenuMicBase = 3000'u64
@@ -571,12 +572,33 @@ proc showMonitorHighlight*(app: AppUi, mon: MonitorInfo) =
     discard SetTimer(app.hOverlay, TimerOverlayId, 33, nil)
     discard InvalidateRect(app.hOverlay, nil, 0)
 
+proc persistHudState(app: AppUi) =
+  if app.hwnd != nil:
+    var rc: RECT
+    if GetWindowRect(app.hwnd, addr rc) != 0:
+      app.cfg.hudX = rc.left
+      app.cfg.hudY = rc.top
+  app.cfg.alwaysOnTop = app.alwaysOnTop
+  app.cfg.drawerOpen = app.drawerOpen
+  app.cfg.showUsageBesideMic = app.showUsageBadge
+  if app.client != nil:
+    app.cfg.micMuted = app.client.audioIn.isMuted()
+    app.cfg.visionEnabled = app.client.visionOn.load()
+    app.cfg.controlEnabled = app.client.autoState.enabled.load()
+    app.cfg.earlyActionEnabled = app.client.earlyActionOn.load()
+  saveConfig(app.cfg)
+
 proc selectWatchMonitor*(app: AppUi, idx: int) =
   if app.monitors.len == 0:
     return
   let clamped = ((idx mod app.monitors.len) + app.monitors.len) mod app.monitors.len
   app.watchMonitor = app.monitors[clamped]
   app.client.autoState.targetMonitor = app.watchMonitor.bounds
+  app.cfg.watchMonitor = if app.watchMonitor.isPrimary: "primary" else: "secondary"
+  app.cfg.watchMonitorName =
+    if app.watchMonitor.hardwareId.len > 0: app.watchMonitor.hardwareId
+    else: app.watchMonitor.name
+  app.persistHudState()
   let fullName = app.watchMonitorFullName()
   app.updateWindowTitle()
   app.monitorNoticeText = "Watching " & fullName & " (" & $app.watchMonitor.bounds.width & "x" & $app.watchMonitor.bounds.height & ")"
@@ -771,6 +793,7 @@ proc toggleDrawer*(app: AppUi) =
   discard GetWindowRect(app.hwnd, addr rc)
   let newH = if app.drawerOpen: BarHeight + DrawerHeight else: BarHeight
   discard MoveWindow(app.hwnd, rc.left, rc.top, BarWidth, newH, 1)
+  app.persistHudState()
   discard InvalidateRect(app.hwnd, nil, 0)
 
 # ---- Painting (Single-Bar Minimalist HUD) ----
@@ -958,9 +981,19 @@ proc openAccountSettings*(app: AppUi) =
   var curAuth: GCloudAuth
   withLock(app.authLock):
     curAuth = app.auth
+  # Snapshot latest HUD position into cfg before opening settings
+  if app.hwnd != nil:
+    var rc: RECT
+    if GetWindowRect(app.hwnd, addr rc) != 0:
+      app.cfg.hudX = rc.left
+      app.cfg.hudY = rc.top
   let cb: SettingsSavedCallback = proc(newCfg: SpacefallConfig, newAuth: GCloudAuth) {.gcsafe.} =
     app.applyNewSettings(newCfg, newAuth)
-  openSettingsDialog(app.hwnd, app.hudMonitor, app.cfg, curAuth, app.hAppIcon, cb)
+  let movedCb: SettingsMovedCallback = proc(sx, sy: int32) {.gcsafe.} =
+    app.cfg.settingsX = sx
+    app.cfg.settingsY = sy
+    saveConfig(app.cfg)
+  openSettingsDialog(app.hwnd, app.hudMonitor, app.cfg, curAuth, app.hAppIcon, cb, movedCb)
 
 proc showContextMenu(app: AppUi) =
   let hMenu = CreatePopupMenu()
@@ -979,6 +1012,7 @@ proc showContextMenu(app: AppUi) =
   let visOn = app.client != nil and app.client.visionOn.load()
   let ctrlOn = app.client != nil and app.client.autoState.enabled.load() and not app.client.autoState.emergencyStopped.load()
   let idleOn = app.client != nil and app.client.idleNarrationOn.load()
+  let earlyOn = app.client != nil and app.client.earlyActionOn.load()
 
   proc addItem(menu: HMENU, id: uint64, label: string, checked = false, disabled = false) =
     let w = toWide(label)
@@ -1008,6 +1042,7 @@ proc showContextMenu(app: AppUi) =
 
   addItem(hMenu, MenuControl, "Desktop Control (Click / Type)", ctrlOn)
   addItem(hMenu, MenuIdleSpeak, "Idle Screen Commentary", idleOn)
+  addItem(hMenu, MenuEarlyAction, "Early Action (2-3 Words / 1s)", earlyOn)
 
   # Microphone submenu directly above the Watch monitor separator & list
   let hMicSub = CreatePopupMenu()
@@ -1114,10 +1149,12 @@ proc showContextMenu(app: AppUi) =
   of MenuMic:
     let nextMuted = not app.client.audioIn.isMuted()
     app.client.audioIn.setMuted(nextMuted)
+    app.persistHudState()
     app.appendLog(lkSystem, if nextMuted: "Mic muted" else: "Mic live")
   of MenuVision:
     let nextVis = not app.client.visionOn.load()
     app.client.visionOn.store(nextVis)
+    app.persistHudState()
     app.appendLog(lkSystem, if nextVis: "Screen vision ON" else: "Screen vision OFF")
   of MenuControl:
     if ctrlOn:
@@ -1125,19 +1162,28 @@ proc showContextMenu(app: AppUi) =
       app.appendLog(lkSystem, "Desktop control paused (View-Only)")
     else:
       app.client.resumeControl()
+    app.persistHudState()
   of MenuIdleSpeak:
     let nextIdle = not app.client.idleNarrationOn.load()
     app.client.idleNarrationOn.store(nextIdle)
+    app.cfg.idleCommentarySec = if nextIdle: (if app.cfg.idleCommentarySec > 0: app.cfg.idleCommentarySec else: 12) else: 0
+    app.persistHudState()
     app.appendLog(lkSystem, if nextIdle: "Idle screen commentary ON" else: "Idle screen commentary OFF")
+  of MenuEarlyAction:
+    let nextEarly = not app.client.earlyActionOn.load()
+    app.client.earlyActionOn.store(nextEarly)
+    app.persistHudState()
+    app.appendLog(lkSystem, if nextEarly: "Early incremental action ON (2-3 words / 1s)" else: "Early incremental action OFF")
   of MenuMicDefault:
     app.client.audioIn.selectDevice(WAVE_MAPPER)
+    app.cfg.micName = ""
+    app.persistHudState()
     app.appendLog(lkSystem, "Mic switched to " & app.client.audioIn.getCurrentMicName(app.mics))
   of MenuChangeBilling:
     app.openAccountSettings()
   of MenuToggleUsageBadge:
     app.showUsageBadge = not app.showUsageBadge
-    app.cfg.showUsageBesideMic = app.showUsageBadge
-    saveConfig(app.cfg)
+    app.persistHudState()
     app.refreshBillingSnapshot()
     var rc: RECT
     discard GetClientRect(app.hwnd, addr rc)
@@ -1152,6 +1198,7 @@ proc showContextMenu(app: AppUi) =
     app.alwaysOnTop = not app.alwaysOnTop
     let insertAfter = if app.alwaysOnTop: HWND_TOPMOST else: HWND_NOTOPMOST
     discard SetWindowPos(app.hwnd, insertAfter, 0, 0, 0, 0, SWP_NOMOVE or SWP_NOSIZE or SWP_NOACTIVATE)
+    app.persistHudState()
   of MenuStop:
     app.client.emergencyStop()
   of MenuExit:
@@ -1162,6 +1209,8 @@ proc showContextMenu(app: AppUi) =
     elif cmd >= MenuMicBase and cmd < MenuMicBase + uint64(app.mics.len):
       let chosen = app.mics[int(cmd - MenuMicBase)]
       app.client.audioIn.selectDevice(chosen.id)
+      app.cfg.micName = chosen.name
+      app.persistHudState()
       app.appendLog(lkSystem, "Mic switched to " & chosen.name)
     elif cmd >= MenuFpsBase and cmd < MenuFpsBase + uint64(FpsPresets.len):
       let chosenFps = FpsPresets[int(cmd - MenuFpsBase)]
@@ -1238,9 +1287,11 @@ proc wndProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM): LRESULT {.s
       if gApp.client.running.load():
         let nextMuted = not gApp.client.audioIn.isMuted()
         gApp.client.audioIn.setMuted(nextMuted)
+        gApp.persistHudState()
         gApp.appendLog(lkSystem, if nextMuted: "Mic muted" else: "Mic live")
       else:
         gApp.client.audioIn.setMuted(false)
+        gApp.persistHudState()
         gApp.startConnect()
       discard InvalidateRect(hwnd, nil, 0)
       if gApp.hEdit != nil:
@@ -1301,6 +1352,7 @@ proc wndProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM): LRESULT {.s
       if gApp.client.running.load():
         let nextMuted = not gApp.client.audioIn.isMuted()
         gApp.client.audioIn.setMuted(nextMuted)
+        gApp.persistHudState()
       else:
         gApp.startConnect()
     elif int32(wParam) == HotkeyMonId:
@@ -1332,7 +1384,12 @@ proc wndProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM): LRESULT {.s
     discard EndPaint(hwnd, addr ps)
     return 0
 
+  of WM_EXITSIZEMOVE:
+    gApp.persistHudState()
+    return 0
+
   of WM_CLOSE:
+    gApp.persistHudState()
     discard KillTimer(hwnd, TimerAnimId)
     discard KillTimer(hwnd, TimerBillingId)
     discard UnregisterHotKey(hwnd, HotkeyStopId)
@@ -1381,19 +1438,38 @@ proc runSpacefallUi*() =
   app.cfg = loadConfig()
   app.auth.gcloudBin = findGCloudBin()
   app.alwaysOnTop = app.cfg.alwaysOnTop
+  app.drawerOpen = app.cfg.drawerOpen
   app.showUsageBadge = app.cfg.showUsageBesideMic
 
-  # Discover monitors: Place single-bar HUD on Monitor 2, watch Primary Monitor by default
+  # Discover monitors & restore last selected watch monitor (by saved hardware/GDI name, then primary/secondary)
   app.monitors = enumerateMonitors()
   app.hudMonitor = getSecondaryMonitor(app.monitors)
-  if app.cfg.watchMonitor == "secondary":
-    app.watchMonitor = getSecondaryMonitor(app.monitors)
-  else:
-    app.watchMonitor = getPrimaryMonitor(app.monitors)
+  var matchedMon = false
+  if app.cfg.watchMonitorName.len > 0:
+    let wanted = app.cfg.watchMonitorName.toLowerAscii()
+    for m in app.monitors:
+      if m.hardwareId.toLowerAscii() == wanted or m.name.toLowerAscii() == wanted or m.displayName.toLowerAscii() == wanted:
+        app.watchMonitor = m
+        matchedMon = true
+        break
+  if not matchedMon:
+    if app.cfg.watchMonitor == "secondary":
+      app.watchMonitor = getSecondaryMonitor(app.monitors)
+    else:
+      app.watchMonitor = getPrimaryMonitor(app.monitors)
 
   let onLogCb: UiNotifyCallback = proc(kind: LogKind, msg: string) {.gcsafe.} =
     app.appendLog(kind, msg)
   app.client = newGeminiLiveClient(app.cfg, app.auth, app.watchMonitor.bounds, onLogCb)
+
+  # Restore last selected microphone & mute state
+  app.mics = enumerateMicrophones()
+  if app.cfg.micName.len > 0:
+    for m in app.mics:
+      if m.name == app.cfg.micName:
+        app.client.audioIn.selectDevice(m.id)
+        break
+  app.client.audioIn.setMuted(app.cfg.micMuted)
 
   # Synthesize native Win32 Spacefall icon
   app.hAppIcon = createAppWindowIcon()
@@ -1424,10 +1500,20 @@ proc runSpacefallUi*() =
   owc.lpszClassName = addr overlayClsW[0]
   discard RegisterClassExW(addr owc)
 
-  # Place minimal single-bar HUD cleanly at top-center of the second monitor
+  # Restore saved HUD position if visible on current virtual desktop; otherwise top-center of Monitor 2
   let work = app.hudMonitor.workArea
-  let winX = work.left + (work.width - BarWidth) div 2
-  let winY = work.top + 28
+  let vx = GetSystemMetrics(SM_XVIRTUALSCREEN)
+  let vy = GetSystemMetrics(SM_YVIRTUALSCREEN)
+  let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN)
+  let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN)
+  var winX = work.left + (work.width - BarWidth) div 2
+  var winY = work.top + 28
+  if app.cfg.hudX != UnsetPos and app.cfg.hudY != UnsetPos:
+    if app.cfg.hudX >= vx - BarWidth + 80 and app.cfg.hudX <= vx + vw - 80 and
+       app.cfg.hudY >= vy - 10 and app.cfg.hudY <= vy + vh - 40:
+      winX = app.cfg.hudX
+      winY = app.cfg.hudY
+  let initH = if app.drawerOpen: BarHeight + DrawerHeight else: BarHeight
   let initMonName = app.watchMonitorFullName()
   let titleW = toWide("Spacefall — " & initMonName & " (" & app.watchMonitor.name & ")")
 
@@ -1437,7 +1523,7 @@ proc runSpacefallUi*() =
     addr classW[0],
     addr titleW[0],
     WS_POPUP or WS_CLIPCHILDREN or WS_VISIBLE,
-    winX, winY, BarWidth, BarHeight,
+    winX, winY, BarWidth, initH,
     nil, nil, hInst, nil
   )
   if app.hwnd == nil:

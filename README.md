@@ -14,11 +14,17 @@ Placed automatically at top-center of your **second monitor** (`560×54` px), fe
 - **Right — Mic Icon**: Click to connect with live voice or toggle microphone mute (pulses cyan when live, red slash when muted).
 - **Right-click anywhere on the bar**:
   - Connect / Disconnect, Mute / Unmute Mic
-  - Screen Vision, **Broadcast FPS** (`0.2`, `1`, `4`, `30`, `60` fps), Desktop Control, Idle Screen Commentary
+  - Screen Vision, **Broadcast FPS** (`0.2`, `1`, `4`, `30`, `60` fps), Desktop Control, Idle Screen Commentary, **Early Action (2-3 Words / 1s)** incremental voice execution
   - **Microphone** submenu showing active microphone and all WinMM inputs (hot-swappable mid-session)
   - Direct **Watch Monitor** picker showing full hardware PnP ID + EDID friendly names (with 3-second red marching-ants monitor highlight)
-  - **Billing** submenu showing tokens / USD / INR (refreshed per minute & on menu open), **Change Billing Account / Setup...**, optional **Show Usage Beside Mic** pill toggle, and Reset Usage
+  - **Billing** submenu showing tokens + currencies (refreshed per minute & on menu open), **Currencies** submenu (0–2 max, recent currencies above **Other currencies**), **Change Billing Account / Setup...**, optional condensed stacked **Show Usage Beside Mic** display, and Reset Usage
   - Activity Drawer, Always on Top, Emergency Stop, Exit
+
+## Per-User Persistence (`%APPDATA%\Spacefall\spacefall.ini`)
+
+All preferences are saved per Windows user in `%APPDATA%\Spacefall\spacefall.ini` (varying automatically per Windows account):
+- Last **HUD** and **Settings dialog** window positions (validated against current monitors)
+- Selected **watched monitor** (by hardware ID), **microphone** (by device name) + mute state, **FPS**, **currencies**, **early action**, and **billing/account** configuration.
 
 ## First-Run Onboarding & Settings Dialog
 

@@ -40,11 +40,19 @@ type
     visionOn*: Atomic[bool]
     frameIntervalMs*: Atomic[int32]
     idleNarrationOn*: Atomic[bool]
+    earlyActionOn*: Atomic[bool]
     turnInFlight*: Atomic[bool]
     lastActivityMs*: Atomic[int64]
     statusTextLock: Lock
     statusText: string
     pendingPrompt*: string
+
+    utterLock: Lock
+    curUtterance: string
+    lastWordMs: int64
+    lastEarlyDispatchMs: int64
+    lastDispatchedWords: int
+    utteranceDispatched: bool
 
     usageLock: Lock
     accInputTokens: int64
@@ -153,12 +161,14 @@ proc newGeminiLiveClient*(cfg: SpacefallConfig, auth: GCloudAuth, monRect: RECT,
   initLock(result.sendLock)
   initLock(result.statusTextLock)
   initLock(result.usageLock)
+  initLock(result.utterLock)
   result.state.store(int32(lsDisconnected))
   result.running.store(false)
   result.setupReady.store(false)
   result.visionOn.store(cfg.visionEnabled)
   result.frameIntervalMs.store(fpsToIntervalMs(cfg.fps))
   result.idleNarrationOn.store(cfg.idleCommentarySec > 0)
+  result.earlyActionOn.store(cfg.earlyActionEnabled)
   result.turnInFlight.store(false)
   result.lastActivityMs.store(nowMs())
   result.statusText = "Ready (monitor 2)"
@@ -181,9 +191,12 @@ proc buildSetupPayload(cfg: SpacefallConfig): JsonNode =
     "You are Spacefall, a fast real-time voice and Windows desktop agent running on the user's second monitor while watching their active monitor. " &
     "Be concise, natural, and helpful when speaking. " &
     "You receive live screenshots of the watched monitor. All screen coordinates (x, y) use a normalized 0 to 1000 scale where (0, 0) is top-left and (1000, 1000) is bottom-right of the watched monitor. " &
-    "When the session is idle — meaning there is no recent input from the user and no pending tool-calling action to take — speak aloud in 1 to 2 natural, conversational sentences describing what you currently see on the watched screen, noticing any visible apps, content, or changes without calling any tools. " &
+    "EARLY INCREMENTAL ACTION: Do NOT wait until the end of a long sentence to begin acting. As soon as the first 2 to 3 words reveal a clear, safe intent (such as opening an app, focusing a window, scrolling, or moving toward an obvious target), start taking action immediately. " &
+    "You will receive incremental ~1-second voice updates containing the FULL cumulative transcript from the very first word of the user's utterance so you always retain complete context. " &
+    "If later words refine, expand, or reverse the user's direction (e.g., 'actually...', 'wait, instead...', 'no, open...'), immediately pivot to the updated instruction based on the full transcript from the start. " &
+    "IDLE COMMENTARY: When the session is idle — meaning there is no recent input from the user and no pending tool-calling action to take — speak aloud in 1 to 2 natural, conversational sentences describing what you currently see on the watched screen, noticing any visible apps, content, or changes without calling any tools. " &
     "Use your tools (click, move_mouse, drag, scroll, type_text, press_key, open_app, get_active_window, wait_ms, take_screenshot) whenever the user asks you to perform actions on their PC. " &
-    "Before performing destructive, irreversible, financial, or sensitive actions (sending messages/emails, deleting files, purchasing, changing system security), ask the user for brief verbal confirmation first."
+    "Before performing destructive, irreversible, financial, or sensitive actions (sending messages/emails, deleting files, purchasing, changing system security), always wait and ask the user for brief verbal confirmation first."
 
   let toolsDecl = %*[
     {
@@ -378,6 +391,126 @@ proc sendTextPrompt*(c: GeminiLiveClient, text: string): bool =
   }
   return c.sendJson(msg)
 
+proc countWords(s: string): int =
+  for tok in s.splitWhitespace():
+    if tok.len > 0:
+      inc result
+
+proc hasCourseCorrection(chunk: string): bool =
+  let low = " " & chunk.toLowerAscii() & " "
+  for kw in [" actually ", " instead ", " wait ", " no ", " cancel ", " stop ", " never mind", " nevermind", " scratch that", " change "]:
+    if low.contains(kw):
+      return true
+  return false
+
+proc dispatchIncrementalUtterance(c: GeminiLiveClient, fullText: string, wordCount: int, isFirst, isPivot: bool) =
+  if not c.running.load() or not c.setupReady.load() or fullText.len == 0:
+    return
+  if c.visionOn.load():
+    c.sendScreenFrame()
+  if isPivot:
+    c.audioOut.flush()
+  c.touchActivity()
+  c.turnInFlight.store(true)
+  let tag =
+    if isPivot:
+      "[Incremental voice PIVOT @ " & $wordCount & " words]"
+    elif isFirst:
+      "[Incremental voice START @ " & $wordCount & " words]"
+    else:
+      "[Incremental voice +1s update @ " & $wordCount & " words]"
+  let prompt = tag & " Full words from start: \"" & fullText & "\" — " &
+    (if isPivot:
+      "The user may have changed direction mid-sentence. Re-evaluate the entire utterance from word 1 and pivot immediately."
+    elif isFirst:
+      "Start taking immediate safe action right now if intent is clear; do not wait for the sentence to finish."
+    else:
+      "Continue acting with full context from word 1, refining or pivoting if the user's intent shifted.")
+  let msg = %*{
+    "clientContent": {
+      "turns": [
+        {
+          "role": "user",
+          "parts": [{"text": prompt}]
+        }
+      ],
+      "turnComplete": true
+    }
+  }
+  discard c.sendJson(msg)
+
+proc onInputTranscriptChunk(c: GeminiLiveClient, chunk: string) =
+  let clean = chunk.strip()
+  if clean.len == 0:
+    return
+  let now = nowMs()
+  var shouldDispatch = false
+  var isFirst = false
+  var isPivot = false
+  var fullSnap = ""
+  var wc = 0
+
+  withLock(c.utterLock):
+    # Start fresh utterance if previous utterance finished >2.2s ago
+    if c.curUtterance.len > 0 and (now - c.lastWordMs) > 2200 and not c.turnInFlight.load():
+      c.curUtterance = ""
+      c.lastDispatchedWords = 0
+      c.utteranceDispatched = false
+    if c.curUtterance.len == 0:
+      c.curUtterance = clean
+    else:
+      c.curUtterance.add(" " & clean)
+    c.lastWordMs = now
+    wc = countWords(c.curUtterance)
+    fullSnap = c.curUtterance
+
+    if c.earlyActionOn.load() and wc >= 2:
+      if not c.utteranceDispatched:
+        # First 2-3 words detected: act immediately!
+        c.utteranceDispatched = true
+        c.lastEarlyDispatchMs = now
+        c.lastDispatchedWords = wc
+        shouldDispatch = true
+        isFirst = true
+      elif hasCourseCorrection(clean) and wc > c.lastDispatchedWords:
+        # User changed direction mid-sentence: pivot immediately with full start-to-now context!
+        c.lastEarlyDispatchMs = now
+        c.lastDispatchedWords = wc
+        shouldDispatch = true
+        isPivot = true
+      elif wc > c.lastDispatchedWords and (now - c.lastEarlyDispatchMs) >= 1000:
+        # Gradual 1-second incremental update with full words from start
+        c.lastEarlyDispatchMs = now
+        c.lastDispatchedWords = wc
+        shouldDispatch = true
+
+  if shouldDispatch:
+    c.dispatchIncrementalUtterance(fullSnap, wc, isFirst, isPivot)
+
+proc maybeDispatchScheduledIncremental(c: GeminiLiveClient) =
+  ## Fires gradual ~1-second incremental context updates while the user is still speaking.
+  if not c.earlyActionOn.load() or not c.running.load() or not c.setupReady.load():
+    return
+  let now = nowMs()
+  var shouldDispatch = false
+  var fullSnap = ""
+  var wc = 0
+  withLock(c.utterLock):
+    if c.curUtterance.len > 0 and c.utteranceDispatched:
+      wc = countWords(c.curUtterance)
+      if wc > c.lastDispatchedWords and (now - c.lastEarlyDispatchMs) >= 1000:
+        c.lastEarlyDispatchMs = now
+        c.lastDispatchedWords = wc
+        fullSnap = c.curUtterance
+        shouldDispatch = true
+      elif (now - c.lastWordMs) > 3500 and not c.turnInFlight.load():
+        # Clear completed stale utterance buffer after 3.5s silence
+        c.curUtterance = ""
+        c.lastDispatchedWords = 0
+        c.utteranceDispatched = false
+  if shouldDispatch:
+    c.dispatchIncrementalUtterance(fullSnap, wc, isFirst = false, isPivot = false)
+
 proc sendIdleCommentaryNudge*(c: GeminiLiveClient) =
   ## Nudges Gemini Live to speak about what it sees on the watched screen while idle.
   if not c.running.load() or not c.setupReady.load() or not c.visionOn.load():
@@ -458,6 +591,7 @@ proc handleServerMessage(c: GeminiLiveClient, rawJson: string) =
       let txt = sc["inputTranscription"]{"text"}.getStr("").strip()
       if txt.len > 0:
         c.emitLog(lkUser, txt)
+        c.onInputTranscriptChunk(txt)
 
     if sc.hasKey("outputTranscription"):
       let txt = sc["outputTranscription"]{"text"}.getStr("").strip()
@@ -599,6 +733,7 @@ proc visionThreadProc(c: GeminiLiveClient) {.thread.} =
     let step = if intervalMs <= 40: DWORD(intervalMs) else: 50'u32
     var slept: int32 = 0
     while slept < intervalMs and c.running.load():
+      c.maybeDispatchScheduledIncremental()
       let curTarget = max(16'i32, c.frameIntervalMs.load())
       if slept >= curTarget:
         break
@@ -655,7 +790,7 @@ proc connect*(c: GeminiLiveClient): tuple[ok: bool, err: string] =
     bearerToken = tokRes.token
 
   c.setState(lsConnecting, "Connecting to Vertex AI...")
-  let agentW = toWide("Spacefall/0.1 (Windows; Nim)")
+  let agentW = toWide("Spacefall/" & AppVersion & " (Windows; Nim)")
   let hSession = WinHttpOpen(addr agentW[0], WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nil, nil, 0)
   if hSession == nil:
     c.setState(lsError, "WinHttpOpen failed")

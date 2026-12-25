@@ -30,6 +30,7 @@ const
 
 type
   SettingsSavedCallback* = proc(newCfg: SpacefallConfig, newAuth: GCloudAuth) {.gcsafe.}
+  SettingsMovedCallback* = proc(x, y: int32) {.gcsafe.}
 
   SettingsDialog* = ref object
     hwnd*: HWND
@@ -58,6 +59,7 @@ type
     cfg*: SpacefallConfig
     auth*: GCloudAuth
     onSaved*: SettingsSavedCallback
+    onMoved*: SettingsMovedCallback
 
     dataLock: Lock
     orgs: seq[GCloudOrg]
@@ -241,7 +243,17 @@ proc startWorker(dlg: SettingsDialog, mode: int32) =
   createThread(dlg.workerThread, settingsWorkerProc, dlg)
   dlg.workerActive = true
 
+proc captureDialogPos(dlg: SettingsDialog) =
+  if dlg.hwnd == nil: return
+  var rc: RECT
+  if GetWindowRect(dlg.hwnd, addr rc) != 0:
+    dlg.cfg.settingsX = rc.left
+    dlg.cfg.settingsY = rc.top
+    if dlg.onMoved != nil:
+      dlg.onMoved(rc.left, rc.top)
+
 proc saveAndClose(dlg: SettingsDialog) =
+  dlg.captureDialogPos()
   var newCfg = dlg.cfg
   let authIdx = comboSel(dlg.hAuthMode)
   newCfg.backend = if authIdx == 1: "apikey" else: "vertex"
@@ -337,7 +349,12 @@ proc settingsWndProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM): LRE
       discard
     return 0
 
+  of WM_EXITSIZEMOVE:
+    gDlg.captureDialogPos()
+    return 0
+
   of WM_CLOSE:
+    gDlg.captureDialogPos()
     discard DestroyWindow(hwnd)
     return 0
 
@@ -357,8 +374,9 @@ proc settingsWndProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM): LRE
     return DefWindowProcW(hwnd, msg, wParam, lParam)
 
 proc openSettingsDialog*(parentHwnd: HWND, monitor: MonitorInfo, cfg: SpacefallConfig,
-                         auth: GCloudAuth, hIcon: HICON, onSaved: SettingsSavedCallback) =
-  ## Opens the native Win32 Account, Billing & Setup Dialog centered on `monitor`.
+                         auth: GCloudAuth, hIcon: HICON, onSaved: SettingsSavedCallback,
+                         onMoved: SettingsMovedCallback = nil) =
+  ## Opens the native Win32 Account, Billing & Setup Dialog, restoring its last saved position.
   if gDlg != nil and gDlg.hwnd != nil:
     discard SetForegroundWindow(gDlg.hwnd)
     return
@@ -367,7 +385,8 @@ proc openSettingsDialog*(parentHwnd: HWND, monitor: MonitorInfo, cfg: SpacefallC
     parentHwnd: parentHwnd,
     cfg: cfg,
     auth: auth,
-    onSaved: onSaved
+    onSaved: onSaved,
+    onMoved: onMoved
   )
   initLock(dlg.dataLock)
   dlg.busy.store(false)
@@ -391,9 +410,18 @@ proc openSettingsDialog*(parentHwnd: HWND, monitor: MonitorInfo, cfg: SpacefallC
   discard RegisterClassExW(addr wc)
 
   let work = monitor.workArea
-  let x = work.left + max(20'i32, (work.width - DlgWidth) div 2)
-  let y = work.top + max(60'i32, (work.height - DlgHeight) div 2)
-  let titleW = toWide("Spacefall — Account, Billing & Setup")
+  let vx = GetSystemMetrics(SM_XVIRTUALSCREEN)
+  let vy = GetSystemMetrics(SM_YVIRTUALSCREEN)
+  let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN)
+  let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN)
+  var x = work.left + max(20'i32, (work.width - DlgWidth) div 2)
+  var y = work.top + max(60'i32, (work.height - DlgHeight) div 2)
+  if cfg.settingsX != UnsetPos and cfg.settingsY != UnsetPos:
+    if cfg.settingsX >= vx - 40 and cfg.settingsX <= vx + vw - 120 and
+       cfg.settingsY >= vy - 20 and cfg.settingsY <= vy + vh - 80:
+      x = cfg.settingsX
+      y = cfg.settingsY
+  let titleW = toWide("Spacefall v" & AppVersion & " — Account, Billing & Setup")
 
   dlg.hwnd = CreateWindowExW(
     WS_EX_TOPMOST or WS_EX_APPWINDOW,

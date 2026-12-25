@@ -1,5 +1,9 @@
-## Configuration loader/saver for Spacefall (Vertex AI & Gemini Live API).
+## Per-Windows-user configuration loader/saver (%APPDATA%\Spacefall\spacefall.ini).
 import std/[os, strutils, parseopt]
+
+const
+  AppVersion* = "0.2.0"
+  UnsetPos* = -99999'i32
 
 type
   CurrencyDef* = object
@@ -21,13 +25,22 @@ type
     billingAccountName*: string
     apiKey*: string
     watchMonitor*: string       ## "primary" or "secondary"
+    watchMonitorName*: string   ## Exact monitor hardware/GDI identifier (e.g. LEN67DD, AUOED8F)
+    micName*: string            ## Exact WinMM microphone name ("" = System Default)
+    micMuted*: bool
     controlEnabled*: bool
     visionEnabled*: bool
+    earlyActionEnabled*: bool   ## Act on first 2-3 words & incrementally every 1s
     fps*: float64               ## 0.2, 1.0, 4.0, 30.0, 60.0
     idleCommentarySec*: int     ## Seconds of idle before narrating the watched screen (0 = off)
     jpegQuality*: int
     maxWidth*: int
     alwaysOnTop*: bool
+    drawerOpen*: bool
+    hudX*: int32                ## Last HUD window X position (UnsetPos = default top-center on Monitor 2)
+    hudY*: int32                ## Last HUD window Y position
+    settingsX*: int32           ## Last Settings dialog X position (UnsetPos = centered)
+    settingsY*: int32           ## Last Settings dialog Y position
     windowAlpha*: uint8
     inputUsdPer1M*: float64
     outputUsdPer1M*: float64
@@ -113,13 +126,22 @@ proc defaultConfig*(): SpacefallConfig =
     billingAccountName: "",
     apiKey: "",
     watchMonitor: "primary",
+    watchMonitorName: "",
+    micName: "",
+    micMuted: false,
     controlEnabled: true,
     visionEnabled: true,
+    earlyActionEnabled: true,
     fps: 1.0,
     idleCommentarySec: 12,
     jpegQuality: 65,
     maxWidth: 1280,
     alwaysOnTop: true,
+    drawerOpen: false,
+    hudX: UnsetPos,
+    hudY: UnsetPos,
+    settingsX: UnsetPos,
+    settingsY: UnsetPos,
     windowAlpha: 245'u8,
     inputUsdPer1M: 0.50,
     outputUsdPer1M: 2.00,
@@ -129,15 +151,37 @@ proc defaultConfig*(): SpacefallConfig =
     recentCurrencies: @["INR", "USD", "EUR", "GBP", "JPY"]
   )
 
+proc userConfigPath*(): string =
+  ## Per-Windows-user INI path: %APPDATA%\Spacefall\spacefall.ini
+  ## Automatically varies per signed-in Windows user account.
+  let overridePath = getEnv("SPACEFALL_INI", "").strip()
+  if overridePath.len > 0:
+    return overridePath
+  let appData = getEnv("APPDATA", "").strip()
+  if appData.len > 0:
+    return appData / "Spacefall" / "spacefall.ini"
+  let userProf = getEnv("USERPROFILE", "").strip()
+  if userProf.len > 0:
+    return userProf / "AppData" / "Roaming" / "Spacefall" / "spacefall.ini"
+  return getAppDir() / "spacefall.ini"
+
 proc configPath*(): string =
-  let exeDir = getAppDir()
-  let besideExe = exeDir / "spacefall.ini"
+  ## Returns the active per-user INI path for saving.
+  userConfigPath()
+
+proc configReadPath*(): string =
+  ## Reads from current Windows user's %APPDATA%\Spacefall\spacefall.ini first;
+  ## if not created yet, seeds from an existing local spacefall.ini if present.
+  let userIni = userConfigPath()
+  if fileExists(userIni):
+    return userIni
+  let besideExe = getAppDir() / "spacefall.ini"
   if fileExists(besideExe):
     return besideExe
   let inCwd = getCurrentDir() / "spacefall.ini"
   if fileExists(inCwd):
     return inCwd
-  return besideExe
+  return userIni
 
 proc formatFps*(fps: float64): string =
   if fps < 0.99:
@@ -146,8 +190,8 @@ proc formatFps*(fps: float64): string =
     $int(fps + 0.5)
 
 proc saveConfig*(cfg: SpacefallConfig, path = "") =
-  let target = if path.len > 0: path else: configPath()
-  let content = """# Spacefall configuration (Vertex AI / Gemini Live API)
+  let target = if path.len > 0: path else: userConfigPath()
+  let content = """# Spacefall per-user configuration (v$25)
 backend=$1
 project=$2
 location=$3
@@ -159,19 +203,28 @@ billing_account_id=$8
 billing_account_name=$9
 api_key=$10
 watch_monitor=$11
-control_enabled=$12
-vision_enabled=$13
-fps=$14
-idle_commentary_sec=$15
-jpeg_quality=$16
-max_width=$17
-always_on_top=$18
-input_usd_per_1m=$19
-output_usd_per_1m=$20
-usd_to_inr=$21
-show_usage_beside_mic=$22
-active_currencies=$23
-recent_currencies=$24
+watch_monitor_name=$12
+mic_name=$13
+mic_muted=$14
+control_enabled=$15
+vision_enabled=$16
+early_action_enabled=$17
+fps=$18
+idle_commentary_sec=$19
+jpeg_quality=$20
+max_width=$21
+always_on_top=$22
+drawer_open=$23
+hud_x=$24
+hud_y=$26
+settings_x=$27
+settings_y=$28
+input_usd_per_1m=$29
+output_usd_per_1m=$30
+usd_to_inr=$31
+show_usage_beside_mic=$32
+active_currencies=$33
+recent_currencies=$34
 """ % [
     cfg.backend,
     cfg.project,
@@ -184,13 +237,23 @@ recent_currencies=$24
     cfg.billingAccountName,
     cfg.apiKey,
     cfg.watchMonitor,
+    cfg.watchMonitorName,
+    cfg.micName,
+    $cfg.micMuted,
     $cfg.controlEnabled,
     $cfg.visionEnabled,
+    $cfg.earlyActionEnabled,
     formatFps(cfg.fps),
     $cfg.idleCommentarySec,
     $cfg.jpegQuality,
     $cfg.maxWidth,
     $cfg.alwaysOnTop,
+    $cfg.drawerOpen,
+    $cfg.hudX,
+    AppVersion,
+    $cfg.hudY,
+    $cfg.settingsX,
+    $cfg.settingsY,
     formatFloat(cfg.inputUsdPer1M, ffDecimal, 2),
     formatFloat(cfg.outputUsdPer1M, ffDecimal, 2),
     formatFloat(cfg.usdToInr, ffDecimal, 1),
@@ -199,13 +262,20 @@ recent_currencies=$24
     cfg.recentCurrencies.join(",")
   ]
   try:
+    let parent = parentDir(target)
+    if parent.len > 0:
+      createDir(parent)
     writeFile(target, content)
-  except IOError:
-    discard
+  except CatchableError:
+    # Fallback beside exe if AppData is unavailable in restricted environments
+    try:
+      writeFile(getAppDir() / "spacefall.ini", content)
+    except CatchableError:
+      discard
 
 proc loadConfig*(): SpacefallConfig =
   result = defaultConfig()
-  let path = configPath()
+  let path = configReadPath()
   if fileExists(path):
     try:
       for rawLine in lines(path):
@@ -229,8 +299,12 @@ proc loadConfig*(): SpacefallConfig =
         of "billing_account_name": result.billingAccountName = v
         of "api_key": result.apiKey = v
         of "watch_monitor": result.watchMonitor = v.toLowerAscii()
+        of "watch_monitor_name": result.watchMonitorName = v
+        of "mic_name": result.micName = v
+        of "mic_muted": result.micMuted = v.toLowerAscii() in ["true", "1", "yes"]
         of "control_enabled": result.controlEnabled = v.toLowerAscii() in ["true", "1", "yes"]
         of "vision_enabled": result.visionEnabled = v.toLowerAscii() in ["true", "1", "yes"]
+        of "early_action_enabled": result.earlyActionEnabled = v.toLowerAscii() in ["true", "1", "yes"]
         of "fps":
           try: result.fps = clamp(parseFloat(v), 0.1, 60.0)
           except ValueError: discard
@@ -244,6 +318,19 @@ proc loadConfig*(): SpacefallConfig =
           try: result.maxWidth = clamp(parseInt(v), 640, 1920)
           except ValueError: discard
         of "always_on_top": result.alwaysOnTop = v.toLowerAscii() in ["true", "1", "yes"]
+        of "drawer_open": result.drawerOpen = v.toLowerAscii() in ["true", "1", "yes"]
+        of "hud_x":
+          try: result.hudX = int32(parseInt(v))
+          except ValueError: discard
+        of "hud_y":
+          try: result.hudY = int32(parseInt(v))
+          except ValueError: discard
+        of "settings_x":
+          try: result.settingsX = int32(parseInt(v))
+          except ValueError: discard
+        of "settings_y":
+          try: result.settingsY = int32(parseInt(v))
+          except ValueError: discard
         of "input_usd_per_1m":
           try: result.inputUsdPer1M = parseFloat(v)
           except ValueError: discard
