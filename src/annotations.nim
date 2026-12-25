@@ -14,6 +14,7 @@ type
     akArrow
     akText
     akCircle
+    akCursor
 
   AnnotItem* = object
     kind*: AnnotKind
@@ -241,6 +242,37 @@ proc renderOverlayLayered(mgr: AnnotationManager) =
       of akText:
         drawCalloutPill(g, it.text, px1, py1, col, cfloat(w))
 
+      of akCursor:
+        # Spacefall virtual on-screen arrow cursor (shown ONLY while Spacefall is actively taking control!)
+        var ptrPts: array[7, PointF] = [
+          PointF(x: px1,        y: py1),
+          PointF(x: px1,        y: py1 + 26.0'f32),
+          PointF(x: px1 + 7.0,  y: py1 + 20.0'f32),
+          PointF(x: px1 + 12.0, y: py1 + 30.0'f32),
+          PointF(x: px1 + 16.5, y: py1 + 27.5'f32),
+          PointF(x: px1 + 11.5, y: py1 + 18.0'f32),
+          PointF(x: px1 + 20.0, y: py1 + 18.0'f32)
+        ]
+        # Luminous halo around tip
+        var bHalo: GpSolidFill = nil
+        if GdipCreateSolidFill(glowCol, addr bHalo) == 0 and bHalo != nil:
+          discard GdipFillEllipse(g, bHalo, px1 - 12.0, py1 - 12.0, 24.0, 24.0)
+          discard GdipDeleteBrush(bHalo)
+        # Filled glowing teal pointer arrow
+        var bPtr: GpSolidFill = nil
+        if GdipCreateSolidFill(col, addr bPtr) == 0 and bPtr != nil:
+          discard GdipFillPolygon(g, bPtr, addr ptrPts[0], 7, 0)
+          discard GdipDeleteBrush(bPtr)
+        # Crisp bright white outline so cursor pops on any light or dark app
+        var pRim: GpPen = nil
+        if GdipCreatePen1(ARGB(255, 248, 252, 255), 1.8'f32, UnitPixel, addr pRim) == 0 and pRim != nil:
+          for i in 0 ..< 7:
+            let nxt = (i + 1) mod 7
+            discard GdipDrawLine(g, pRim, ptrPts[i].x, ptrPts[i].y, ptrPts[nxt].x, ptrPts[nxt].y)
+          discard GdipDeletePen(pRim)
+        if it.text.len > 0:
+          drawCalloutPill(g, it.text, px1 + 66.0'f32, max(12.0'f32, py1 + 24.0'f32), col, cfloat(w))
+
     # Debug Mode: draw the exact rectangular screenshot capture ROI + corner brackets + badge
     if showRoi:
       let rx = clamp(cfloat(roiRect.left - mgr.monRect.left) + 3.0'f32, 3.0'f32, cfloat(w - 12))
@@ -362,6 +394,25 @@ proc addCircle*(mgr: AnnotationManager, x, y, radius: float, label, colorName: s
     text: label, color: parseAnnotColor(colorName),
     expiresAtMs: annotNowMs() + int64(clamp(durationMs, 800, 30000))
   ))
+
+proc showVirtualCursor*(mgr: AnnotationManager, x, y: float, label = "Spacefall", durationMs = 2200) {.gcsafe.} =
+  ## Places Spacefall's glowing virtual on-screen arrow cursor while Spacefall is taking control
+  ## (replaces any prior virtual cursor so the user always sees exactly one clean agent cursor).
+  if mgr == nil: return
+  let item = AnnotItem(
+    kind: akCursor, x1: x, y1: y,
+    text: label, color: ARGB(255, 45, 212, 191),
+    expiresAtMs: annotNowMs() + int64(clamp(durationMs, 500, 12000))
+  )
+  withLock(mgr.lock):
+    var kept: seq[AnnotItem] = @[]
+    for it in mgr.items:
+      if it.kind != akCursor:
+        kept.add(it)
+    kept.add(item)
+    mgr.items = kept
+  if mgr.hwnd != nil:
+    discard PostMessageW(mgr.hwnd, WM_ANNOT_REFRESH, 0, 0)
 
 proc showCaptureRoi*(mgr: AnnotationManager, roiRect: RECT, label: string, durationMs = 2500) {.gcsafe.} =
   ## Displays the exact rectangular ROI being captured for screenshots when Debug Mode is enabled.

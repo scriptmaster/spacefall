@@ -151,17 +151,32 @@ proc testDebugModeAndPlaceholder() =
   mgr.clearCaptureRoi()
   doAssert not mgr.debugRoiActive
 
-  # 7. Region change resets Vertex AI error state, warm session, and endpoint host cleanly
+  # 7. Region & billing account change resets Vertex AI error state, warm session, and endpoint host cleanly
   cli.setState(lsError, "HTTP 404 from asia-southeast1")
   doAssert cli.getState() == lsError
   var cfgUs = defCfg
   cfgUs.backend = "vertex"
   cfgUs.project = "my-gcp-project"
   cfgUs.location = "us-central1"
+  cfgUs.billingAccountId = "01354D-188236-940E7C"
+  cfgUs.billingAccountName = "Updated Billing"
   cli.resetForConfigChange(cfgUs, auth)
   doAssert cli.getState() == lsDisconnected, "resetForConfigChange must clear lsError!"
   doAssert cli.cfg.location == "us-central1" and cli.cfg.wsHost() == "us-central1-aiplatform.googleapis.com"
+  doAssert cli.cfg.billingAccountId == "01354D-188236-940E7C"
   doAssert not cli.warmedUp.load()
+
+  # 7b. Continuous screen-state drift & previous-tab history detection
+  cli.updateVerifiedBaseline(11111'u64, cast[HWND](100), "Google Slides - Presentation")
+  let noDrift = cli.detectUnexpectedDrift(11111'u64, cast[HWND](100), "Google Slides - Presentation")
+  doAssert not noDrift.screenDrift and not noDrift.tabOrWinDrift
+  let extDrift = cli.detectUnexpectedDrift(22222'u64, cast[HWND](100), "Google Slides - Presentation")
+  doAssert extDrift.screenDrift and not extDrift.tabOrWinDrift, "External screen pixel change must trigger screenDrift"
+  let tabDrift = cli.detectUnexpectedDrift(22222'u64, cast[HWND](100), "New Tab - Google Chrome")
+  doAssert tabDrift.tabOrWinDrift and tabDrift.prevWin == "Google Slides - Presentation", "Tab change must trigger tabOrWinDrift"
+  cli.recordWindowHistory("New Tab - Google Chrome")
+  let hist = cli.getTabHistory()
+  doAssert hist.len >= 2 and hist[^2] == "Google Slides - Presentation" and hist[^1] == "New Tab - Google Chrome"
 
   # 8. Formal ROI crop + screen hash + action queue + focus-on-monitor guard (never type into wrong monitor / terminal!)
   let clickRoi = computeActionRoi(monRect, 2000, 30, 240, 160)

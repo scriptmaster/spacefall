@@ -174,6 +174,32 @@ proc postDirectMouseClick*(px, py: int32, button: string, doubleClick = false): 
     discard PostMessageW(target, wmUp, 0, lp)
   return true
 
+proc postDirectMouseDrag*(x1, y1, x2, y2: int32): bool =
+  ## Non-intrusive Win32 PostMessageW drag (and click-click fallback safe) so dragging pieces
+  ## or UI elements on Monitor 2 NEVER moves the user's physical cursor off Monitor 1!
+  var pt1 = POINT(x: x1, y: y1)
+  let target = WindowFromPoint(pt1)
+  if target == nil:
+    return false
+  var c1 = pt1
+  var c2 = POINT(x: x2, y: y2)
+  discard ScreenToClient(target, addr c1)
+  discard ScreenToClient(target, addr c2)
+
+  let lp1 = makeLParamXY(c1.x, c1.y)
+  let lp2 = makeLParamXY(c2.x, c2.y)
+  discard PostMessageW(target, WM_MOUSEMOVE, 0, lp1)
+  Sleep(18)
+  discard PostMessageW(target, WM_LBUTTONDOWN, MK_LBUTTON_FLAG, lp1)
+  Sleep(30)
+  for step in 1 .. 4:
+    let ix = c1.x + ((c2.x - c1.x) * int32(step)) div 4
+    let iy = c1.y + ((c2.y - c1.y) * int32(step)) div 4
+    discard PostMessageW(target, WM_MOUSEMOVE, MK_LBUTTON_FLAG, makeLParamXY(ix, iy))
+    Sleep(18)
+  discard PostMessageW(target, WM_LBUTTONUP, 0, lp2)
+  return true
+
 proc sendMouseClickAt*(px, py: int32, button: string, doubleClick = false): string =
   ## Sends separate absolute-positioned SendInput down + dwell + up events so Chromium/Chrome tabs,
   ## Electron apps, and unfocused Windows controls reliably activate and register the click.
@@ -245,19 +271,24 @@ proc isForegroundOnTargetMonitor*(st: AutomationState): tuple[ok: bool, fgHwnd: 
               cy >= mon.top - 32 and cy <= mon.bottom + 32
   (onMon, fg, title)
 
-proc typeUnicodeText*(text: string, st: AutomationState): tuple[ok: bool, err: string, focusChanged: bool] =
+proc typeUnicodeText*(text: string, st: AutomationState): tuple[
+    ok: bool, err: string, focusChanged: bool, charsTyped: int, typedPrefix: string] =
   let fgChk = st.isForegroundOnTargetMonitor()
   if not fgChk.ok:
-    return (false, "Active window '" & fgChk.title & "' is not on the watched monitor (focus changed)", true)
+    return (false, "Active window '" & fgChk.title & "' is not on the watched monitor (focus changed)", true, 0, "")
   let startFg = fgChk.fgHwnd
   let wide = toWide(text)
-  for i in 0 ..< (wide.len - 1): # exclude trailing null
+  let totalChars = wide.len - 1
+  for i in 0 ..< totalChars: # exclude trailing null
     if isEscPressed() or st.emergencyStopped.load():
       st.emergencyStopped.store(true)
-      return (false, "Typing interrupted by Esc", false)
+      let prefix = if i > 0: fromWide(wide[0 ..< i]) else: ""
+      return (false, "Typing interrupted by Esc after " & $i & "/" & $totalChars & " chars", false, i, prefix)
     # Formal per-character focus guard: if user switches focus mid-typing, stop immediately!
     if GetForegroundWindow() != startFg:
-      return (false, "Typing aborted immediately because user changed window focus", true)
+      let prefix = if i > 0: fromWide(wide[0 ..< i]) else: ""
+      return (false, "Typing aborted immediately after " & $i & "/" & $totalChars &
+              " chars because window focus changed", true, i, prefix)
     let ch = wide[i]
     if ch == uint16('\n'):
       sendKeyEvent(VK_RETURN, false)
@@ -274,7 +305,7 @@ proc typeUnicodeText*(text: string, st: AutomationState): tuple[ok: bool, err: s
     inputs[1].u.ki.dwFlags = KEYEVENTF_UNICODE or KEYEVENTF_KEYUP
     discard SendInput(2, addr inputs[0], INT(sizeof(INPUT)))
     Sleep(6)
-  return (true, "", false)
+  return (true, "", false, totalChars, text)
 
 proc parseKeyName*(name: string): tuple[vk: WORD, extended: bool] =
   let k = name.strip().toLowerAscii()
@@ -407,10 +438,28 @@ proc executeToolCall*(st: AutomationState, name: string, args: JsonNode): tuple[
     let dbl = args{"double_click"}.getBool(false)
     let (px, py) = normToPixel(mon, nx, ny)
     let (winTitle, winCls) = getWindowAtPointInfo(px, py)
-    if not moveCursorExact(px, py, st):
-      return ("click interrupted", %*{"ok": false, "error": "Interrupted by Esc"}, false)
-    Sleep(25)
-    let clickMode = sendMouseClickAt(px, py, button, dbl)
+    # Non-intrusive multi-monitor protection: if the user's physical mouse cursor is currently
+    # on ANOTHER monitor (e.g. playing on primary LEN* monitor), use direct Win32 PostMessageW
+    # at exact ScreenToClient coordinates so we NEVER hijack their cursor or disturb Monitor 1!
+    var curPt: POINT
+    discard GetCursorPos(addr curPt)
+    let cursorOnWatchedMon =
+      curPt.x >= mon.left and curPt.x < mon.right and
+      curPt.y >= mon.top and curPt.y < mon.bottom
+    var clickMode = ""
+    if not cursorOnWatchedMon:
+      if postDirectMouseClick(px, py, button, dbl):
+        clickMode = "postmessage_non_intrusive"
+      else:
+        clickMode = "postmessage_no_target"
+    else:
+      # Save user's physical cursor, perform click, then immediately restore so user moves mouse fluidly!
+      if not moveCursorExact(px, py, st):
+        return ("click interrupted", %*{"ok": false, "error": "Interrupted by Esc"}, false)
+      Sleep(25)
+      clickMode = sendMouseClickAt(px, py, button, dbl)
+      Sleep(20)
+      discard SetCursorPos(curPt.x, curPt.y)
     Sleep(60)
     var actual: POINT
     discard GetCursorPos(addr actual)
@@ -430,18 +479,37 @@ proc executeToolCall*(st: AutomationState, name: string, args: JsonNode): tuple[
       return ("drag blocked: " & chk.err, %*{"ok": false, "error": chk.err}, false)
     let (x1, y1) = normToPixel(mon, args{"from_x"}.getFloat(500.0), args{"from_y"}.getFloat(500.0))
     let (x2, y2) = normToPixel(mon, args{"to_x"}.getFloat(500.0), args{"to_y"}.getFloat(500.0))
-    if not moveCursorExact(x1, y1, st):
-      return ("drag interrupted", %*{"ok": false, "error": "Interrupted by Esc"}, false)
-    Sleep(20)
-    sendMouseAbsEvent(x1, y1, MOUSEEVENTF_LEFTDOWN)
-    Sleep(40)
-    let moved = moveCursorExact(x2, y2, st)
-    Sleep(25)
-    sendMouseAbsEvent(x2, y2, MOUSEEVENTF_LEFTUP)
-    if not moved:
-      return ("drag interrupted", %*{"ok": false, "error": "Interrupted by Esc"}, false)
-    Sleep(60)
-    return ("drag(" & $x1 & "," & $y1 & " -> " & $x2 & "," & $y2 & ")", %*{"ok": true}, true)
+    var curPt: POINT
+    discard GetCursorPos(addr curPt)
+    let cursorOnWatchedMon =
+      curPt.x >= mon.left and curPt.x < mon.right and
+      curPt.y >= mon.top and curPt.y < mon.bottom
+    var dragMode = "sendinput"
+    if not cursorOnWatchedMon:
+      discard postDirectMouseDrag(x1, y1, x2, y2)
+      dragMode = "postmessage_non_intrusive"
+    else:
+      if not moveCursorExact(x1, y1, st):
+        return ("drag interrupted", %*{"ok": false, "error": "Interrupted by Esc"}, false)
+      Sleep(20)
+      sendMouseAbsEvent(x1, y1, MOUSEEVENTF_LEFTDOWN)
+      Sleep(35)
+      let pressed = (GetAsyncKeyState(INT(VK_LBUTTON_KEY)) and 0x8000'i16) != 0
+      if pressed:
+        let moved = moveCursorExact(x2, y2, st)
+        Sleep(25)
+        sendMouseAbsEvent(x2, y2, MOUSEEVENTF_LEFTUP)
+        Sleep(20)
+        discard SetCursorPos(curPt.x, curPt.y)
+        if not moved:
+          return ("drag interrupted", %*{"ok": false, "error": "Interrupted by Esc"}, false)
+      else:
+        sendMouseAbsEvent(x1, y1, MOUSEEVENTF_LEFTUP)
+        discard postDirectMouseDrag(x1, y1, x2, y2)
+        discard SetCursorPos(curPt.x, curPt.y)
+        dragMode = "postmessage_fallback"
+    Sleep(65)
+    return ("drag(" & $x1 & "," & $y1 & " -> " & $x2 & "," & $y2 & ")", %*{"ok": true, "drag_mode": dragMode}, true)
 
   of "scroll":
     let chk = st.checkAllowed()
@@ -469,9 +537,22 @@ proc executeToolCall*(st: AutomationState, name: string, args: JsonNode): tuple[
     let txt = args{"text"}.getStr("")
     let res = typeUnicodeText(txt, st)
     if not res.ok:
-      return ("type_text aborted: " & res.err, %*{"ok": false, "focus_changed_by_user": res.focusChanged, "error": res.err}, true)
+      let incomplete = res.charsTyped > 0 and res.charsTyped < txt.len
+      return ("type_text aborted: " & res.err, %*{
+        "ok": false,
+        "focus_changed_by_user": res.focusChanged,
+        "incomplete_sentence": incomplete,
+        "chars_typed": res.charsTyped,
+        "expected_length": txt.len,
+        "incomplete_text_typed": res.typedPrefix,
+        "needs_cleanup_or_undo": incomplete,
+        "error": res.err
+      }, true)
     let preview = if txt.len > 32: txt[0 ..< 32] & "..." else: txt
-    return ("type_text(\"" & preview & "\")", %*{"ok": true, "length": txt.len}, true)
+    return ("type_text(\"" & preview & "\")", %*{
+      "ok": true, "length": txt.len, "chars_typed": res.charsTyped,
+      "incomplete_sentence": false
+    }, true)
 
   of "press_key":
     let keys = args{"keys"}.getStr("")

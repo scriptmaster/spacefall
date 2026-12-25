@@ -1,7 +1,7 @@
 ## Minimal single-bar chromeless Spacefall HUD (Icon + Textbox + Mic) with custom GDI+
 ## rounded tabbed drawer: ( Activity ) ( Settings ) — 100% pure Nim + Native Win32 API.
 import std/[locks, math, strutils, atomics, times, os]
-import winapi, config, gcloud_auth, screen_capture, audio, automation, gemini_live, annotations
+import winapi, config, brand, gcloud_auth, screen_capture, audio, automation, gemini_live, annotations
 
 const
   WindowClassName = "SpacefallChromelessHUD"
@@ -81,6 +81,7 @@ type
     elSetRefresh
     elSetModeVertex
     elSetModeApiKey
+    elSetModeLocal
     elSetOrg
     elSetBilling
     elSetProject
@@ -633,11 +634,16 @@ proc syncSettingsEditBox(app: AppUi) =
   if app.hSettingsEdit == nil: return
   if app.draftBackend == "apikey":
     setEditText(app.hSettingsEdit, app.draftApiKey)
+  elif app.draftBackend == "local":
+    setEditText(app.hSettingsEdit, app.cfg.localUrl)
   else:
     setEditText(app.hSettingsEdit, app.draftCmd)
 
 proc initDraftFromConfig(app: AppUi) =
-  app.draftBackend = if app.cfg.backend == "apikey": "apikey" else: "vertex"
+  app.draftBackend =
+    if app.cfg.backend == "apikey": "apikey"
+    elif app.cfg.backend == "local": "local"
+    else: "vertex"
   app.draftOrgId = app.cfg.organizationId
   app.draftOrgLabel = if app.cfg.organizationId.len > 0: app.cfg.organizationId else: "(Personal / No Organization)"
   app.draftBillId = app.cfg.billingAccountId
@@ -724,6 +730,8 @@ proc applyDraftSettings(app: AppUi, preserveCmdOut = false) =
     let boxVal = getEditText(app.hSettingsEdit)
     if app.draftBackend == "apikey":
       app.draftApiKey = boxVal
+    elif app.draftBackend == "local":
+      if boxVal.len > 0: app.cfg.localUrl = boxVal
     else:
       app.draftCmd = boxVal
 
@@ -756,9 +764,14 @@ proc applyDraftSettings(app: AppUi, preserveCmdOut = false) =
 
   if not preserveCmdOut:
     withLock(app.settingsLock):
-      app.settingsCmdOut = "Saved & reset Vertex AI (" & app.cfg.location & ") -> " & userConfigPath()
-  app.appendLog(lkSystem, "Vertex AI reconfigured (" &
-    (if app.cfg.backend == "apikey": "API Key" else: app.cfg.project & " / " & app.cfg.location) & ")")
+      if app.cfg.backend == "local":
+        app.settingsCmdOut = "Saved Local VLM (" & app.cfg.localUrl & " • $0.00 billing)"
+      else:
+        app.settingsCmdOut = "Saved & reset (" & app.cfg.location & ")"
+  app.appendLog(lkSystem, "Backend configured (" &
+    (if app.cfg.backend == "local": "Local VLM " & app.cfg.localUrl & " • $0.00"
+     elif app.cfg.backend == "apikey": "API Key"
+     else: app.cfg.project & " / " & app.cfg.location) & ")")
 
   if wasLive:
     app.startConnect()
@@ -1068,9 +1081,10 @@ proc updateLayout*(app: AppUi, w, h: int32) =
       app.hitElems.add(HitElem(id: elSetSignIn, rect: RECT(left: w - 186, top: 102, right: w - 54, bottom: 130)))
       app.hitElems.add(HitElem(id: elSetRefresh, rect: RECT(left: w - 46, top: 102, right: w - 18, bottom: 130)))
 
-      # Auth Mode segmented pills
-      app.hitElems.add(HitElem(id: elSetModeVertex, rect: RECT(left: 18, top: 138, right: 278, bottom: 166)))
-      app.hitElems.add(HitElem(id: elSetModeApiKey, rect: RECT(left: 284, top: 138, right: w - 18, bottom: 166)))
+      # Auth Mode segmented pills (3 pills: Vertex AI | API Key | Local VLM $0)
+      app.hitElems.add(HitElem(id: elSetModeVertex, rect: RECT(left: 18, top: 138, right: 196, bottom: 166)))
+      app.hitElems.add(HitElem(id: elSetModeApiKey, rect: RECT(left: 202, top: 138, right: 356, bottom: 166)))
+      app.hitElems.add(HitElem(id: elSetModeLocal, rect: RECT(left: 362, top: 138, right: w - 18, bottom: 166)))
 
       # Rounded selector cards
       app.hitElems.add(HitElem(id: elSetOrg, rect: RECT(left: 18, top: 174, right: w - 18, bottom: 204)))
@@ -1098,7 +1112,7 @@ proc openDrawerToTab*(app: AppUi, tab: DrawerTab) =
   app.activeTab = tab
   if tab == dtSettings:
     app.initDraftFromConfig()
-    if not app.settingsLoaded and not app.settingsBusy.load():
+    if not app.settingsLoaded and not app.settingsBusy.load() and getEnv("SPACEFALL_DEMO_SANITIZE") != "1":
       app.startSettingsWorker(0)
   if not wasOpen:
     var rc: RECT
@@ -1255,7 +1269,10 @@ proc paintWindow*(app: AppUi, hdc: HDC, w, h: int32) =
         active = earlyOn, hovered = (app.hovered == elActEarly), accentColor = ARGB(255, 167, 139, 250))
       drawPillBtn(g, app.findElemRect(elActFps), formatFps(app.cfg.fps) & " fps",
         active = true, hovered = (app.hovered == elActFps), accentColor = ARGB(255, 56, 189, 248))
-      let monShort = if app.watchMonitor.hardwareId.len > 0: app.watchMonitor.hardwareId else: app.watchMonitor.name
+      let monShort =
+        if getEnv("SPACEFALL_DEMO_SANITIZE") == "1": "Monitor 2"
+        elif app.watchMonitor.hardwareId.len > 0: app.watchMonitor.hardwareId
+        else: app.watchMonitor.name
       drawPillBtn(g, app.findElemRect(elActMonitor), monShort,
         active = true, hovered = (app.hovered == elActMonitor), accentColor = ARGB(255, 45, 212, 191))
       drawCircleBtn(g, app.findElemRect(elActStop), active = false, danger = true,
@@ -1277,7 +1294,7 @@ proc paintWindow*(app: AppUi, hdc: HDC, w, h: int32) =
       let startIdx = max(0, endIdx - maxVis)
 
       if items.len == 0:
-        drawTextGdip(g, "No activity yet — click the orb or mic to go live.\nEarly action listens on your first 2-3 words and updates every 1s.",
+        drawTextGdip(g, "No activity yet — click the orb or mic to go live.",
           32.0, feedTop + 20.0, cfloat(w - 64), feedH - 40.0, 12.0, ARGB(255, 104, 120, 148),
           hAlign = StringAlignmentCenter, vAlign = StringAlignmentCenter)
       else:
@@ -1302,7 +1319,9 @@ proc paintWindow*(app: AppUi, hdc: HDC, w, h: int32) =
       withLock(app.settingsLock):
         stLine = app.settingsStatus
         cmdOut = app.settingsCmdOut
-      if stLine.len == 0:
+      if getEnv("SPACEFALL_DEMO_SANITIZE") == "1":
+        stLine = "Google: alex@example.com"
+      elif stLine.len == 0:
         withLock(app.authLock):
           stLine = if app.auth.account.len > 0: "Google: " & app.auth.account else: "Sign in with Google or paste an API key"
 
@@ -1314,11 +1333,14 @@ proc paintWindow*(app: AppUi, hdc: HDC, w, h: int32) =
         hovered = (app.hovered == elSetRefresh), glyph = "↻")
 
       # Auth Mode Segmented Pills
-      drawPillBtn(g, app.findElemRect(elSetModeVertex), "Google Cloud / Vertex AI",
-        active = (app.draftBackend != "apikey"), hovered = (app.hovered == elSetModeVertex))
-      drawPillBtn(g, app.findElemRect(elSetModeApiKey), "Gemini API Key (Direct)",
+      drawPillBtn(g, app.findElemRect(elSetModeVertex), "Google Cloud / Vertex",
+        active = (app.draftBackend == "vertex"), hovered = (app.hovered == elSetModeVertex))
+      drawPillBtn(g, app.findElemRect(elSetModeApiKey), "Gemini API Key",
         active = (app.draftBackend == "apikey"), hovered = (app.hovered == elSetModeApiKey),
         accentColor = ARGB(255, 167, 139, 250))
+      drawPillBtn(g, app.findElemRect(elSetModeLocal), "Local VLM ($0)",
+        active = (app.draftBackend == "local"), hovered = (app.hovered == elSetModeLocal),
+        accentColor = ARGB(255, 52, 211, 153))
 
       # Rounded Selector Rows
       drawSelectorRow(g, app.findElemRect(elSetOrg), "Organization", app.draftOrgLabel, app.hovered == elSetOrg)
@@ -1330,7 +1352,9 @@ proc paintWindow*(app: AppUi, hdc: HDC, w, h: int32) =
       let projVal = if app.draftProject.len > 0: app.draftProject else: "(Select GCP Project)"
       drawSelectorRow(g, app.findElemRect(elSetProject), "Project ID", projVal, app.hovered == elSetProject)
       drawSelectorRow(g, app.findElemRect(elSetRegion), "Region", app.draftLocation, app.hovered == elSetRegion, labelW = 50.0)
-      let micLabel = app.client.audioIn.getCurrentMicName(app.mics)
+      let micLabel =
+        if getEnv("SPACEFALL_DEMO_SANITIZE") == "1": "Studio USB Mic"
+        else: app.client.audioIn.getCurrentMicName(app.mics)
       drawSelectorRow(g, app.findElemRect(elSetMic), "Microphone", micLabel, app.hovered == elSetMic)
 
       # Inline rounded container for Setup Command or API Key Edit box
@@ -1346,13 +1370,14 @@ proc paintWindow*(app: AppUi, hdc: HDC, w, h: int32) =
       strokeRoundRect(g, 18.0, 356.0, cfloat(w - 36), 42.0, 11.0, ARGB(110, 40, 52, 78), 1.0)
       let outShown =
         if cmdOut.len > 0: cmdOut.replace("\r\n", " | ").replace("\n", " | ")
+        elif app.draftBackend == "local": "Local llama.cpp VLM ($0 cost): enter endpoint URL above (e.g. http://127.0.0.1:8080) and Save & Apply."
         elif app.draftBackend == "apikey": "Paste your Gemini API key above, then click Save & Apply."
         else: "Click any rounded card to choose Billing/Project/Mic, Run command, then Save."
       drawTextGdip(g, outShown, 28.0, 358.0, cfloat(w - 56), 38.0, 10.5, ARGB(255, 152, 170, 200))
 
-      # Footer: INI path caption + rounded Save & Apply pill
-      drawTextGdip(g, "Per-user INI: %APPDATA%\\Spacefall\\spacefall.ini  •  v" & AppVersion,
-        20.0, cfloat(h - 40), cfloat(w - 166), 26.0, 10.0, ARGB(255, 106, 122, 152))
+      # Footer: clean product version + rounded Save & Apply pill (no internal technical paths)
+      drawTextGdip(g, BrandName & "  •  v" & BrandVersion,
+        20.0, cfloat(h - 40), cfloat(w - 166), 26.0, 10.5, ARGB(255, 106, 122, 152))
       drawPillBtn(g, app.findElemRect(elSetSave), "Save & Apply", primary = true,
         hovered = (app.hovered == elSetSave))
 
@@ -1788,7 +1813,8 @@ proc handleElemClick(app: AppUi, id: UiElemId) =
     app.startSettingsWorker(0)
   of elSetModeVertex:
     if app.draftBackend != "vertex":
-      app.draftApiKey = getEditText(app.hSettingsEdit)
+      if app.draftBackend == "apikey": app.draftApiKey = getEditText(app.hSettingsEdit)
+      elif app.draftBackend == "local": app.cfg.localUrl = getEditText(app.hSettingsEdit)
       app.draftBackend = "vertex"
       app.syncSettingsEditBox()
       var cr: RECT
@@ -1796,8 +1822,18 @@ proc handleElemClick(app: AppUi, id: UiElemId) =
       app.updateLayout(cr.width, cr.height)
   of elSetModeApiKey:
     if app.draftBackend != "apikey":
-      app.draftCmd = getEditText(app.hSettingsEdit)
+      if app.draftBackend == "vertex": app.draftCmd = getEditText(app.hSettingsEdit)
+      elif app.draftBackend == "local": app.cfg.localUrl = getEditText(app.hSettingsEdit)
       app.draftBackend = "apikey"
+      app.syncSettingsEditBox()
+      var cr: RECT
+      discard GetClientRect(app.hwnd, addr cr)
+      app.updateLayout(cr.width, cr.height)
+  of elSetModeLocal:
+    if app.draftBackend != "local":
+      if app.draftBackend == "vertex": app.draftCmd = getEditText(app.hSettingsEdit)
+      elif app.draftBackend == "apikey": app.draftApiKey = getEditText(app.hSettingsEdit)
+      app.draftBackend = "local"
       app.syncSettingsEditBox()
       var cr: RECT
       discard GetClientRect(app.hwnd, addr cr)
@@ -2234,16 +2270,30 @@ proc runSpacefallUi*() =
   discard GetClientRect(app.hwnd, addr rc)
   app.updateLayout(rc.width, rc.height)
 
-  discard ShowWindow(app.hwnd, SW_SHOW)
+  let demoNoAct = getEnv("SPACEFALL_DEMO_NOACTIVATE") == "1"
+  discard ShowWindow(app.hwnd, if demoNoAct: 4'i32 else: SW_SHOW)
   discard UpdateWindow(app.hwnd)
   discard SetTimer(app.hwnd, TimerAnimId, 33, nil)
   discard SetTimer(app.hwnd, TimerBillingId, 60000, nil)
 
-  createThread(app.authInitThread, authInitWorker, app)
-  app.authInitActive = true
+  if getEnv("SPACEFALL_DEMO_SANITIZE") != "1":
+    createThread(app.authInitThread, authInitWorker, app)
+    app.authInitActive = true
 
   # Always start with Activity/Settings drawer hidden/collapsed by default (560x54).
   # Users can open Settings anytime by clicking the tokens badge, right-clicking, or double-clicking the orb.
+  let demoTab = getEnv("SPACEFALL_DEMO_TAB", "").toLowerAscii()
+  if demoTab == "activity":
+    app.openDrawerToTab(dtActivity)
+  elif demoTab == "settings":
+    app.openDrawerToTab(dtSettings)
+  if getEnv("SPACEFALL_DEMO_ANNOTATIONS") == "1":
+    discard PostMessageW(app.hwnd, WM_APP_DEMO_ANNOTATE, 0, 0)
+  if getEnv("SPACEFALL_DEMO_MARCHING") == "1":
+    app.showMonitorHighlight(app.watchMonitor)
+    app.monitorNoticeText = "Watching Monitor 2 (1920x1080)"
+    app.monitorNoticeUntilMs = uiNowMs() + 5000
+    discard PostMessageW(app.hwnd, WM_APP_UPDATE, 0, 0)
 
   var msg: MSG
   while GetMessageW(addr msg, nil, 0, 0) > 0:

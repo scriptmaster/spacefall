@@ -4,7 +4,17 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Spacefall — Pure-Nim Chromeless Gemini Live Voice &amp; Desktop Agent</title>
-  <meta name="description" content="Spacefall is a minimalist chromeless single-bar Windows voice & desktop agent powered by Vertex AI / Gemini Live API, written 100% in Nim and Native Win32 API." />
+  <meta name="description" content="Spacefall is a 1.3 MB chromeless 1FPS Skydive alternative for Windows powered by Gemini Live — watches your screen, acts while you speak, and annotates your desktop." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://spacefall.emeraldai.cloud/" />
+  <meta property="og:title" content="Spacefall — 1FPS Skydive alternative. Windows-only Agent in 1.3 MB." />
+  <meta property="og:description" content="Chromeless single-bar Gemini Live desktop agent for Windows. Watches your screen, acts silently mid-speech, draws live Skydive annotations, and ships in 1.3 MB." />
+  <meta property="og:image" content="https://spacefall.emeraldai.cloud/assets/shot-09-annotations.png?v=0.3.3" />
+  <meta property="og:video" content="https://spacefall.emeraldai.cloud/assets/demo.mp4?v=0.3.3" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Spacefall — 1FPS Skydive alternative. Windows-only Agent in 1.3 MB." />
+  <meta name="twitter:description" content="Chromeless single-bar Windows AI desktop agent in 1.3 MB. Live screen vision, desktop annotations, subtle token tracker." />
+  <meta name="twitter:image" content="https://spacefall.emeraldai.cloud/assets/shot-09-annotations.png?v=0.3.3" />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <link rel="shortcut icon" href="./favicon.svg" />
   <meta name="theme-color" content="#0b0e16" />
@@ -124,11 +134,294 @@
     }
     .nav-cta:hover { filter: brightness(1.08); }
 
-    /* Hero */
+    /* Hero with Spacefall edge-of-space YouTube backdrop + landing morph */
     .hero {
-      padding: 78px 0 64px;
+      position: relative;
+      padding: 74px 0 64px;
       text-align: center;
+      overflow: hidden;
     }
+    .hero-yt-wrap {
+      position: absolute;
+      inset: 0;
+      z-index: 0;
+      overflow: hidden;
+      pointer-events: none;
+    }
+    .hero-yt-frame {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      width: 177.78vh;
+      min-width: 100%;
+      height: 56.25vw;
+      min-height: 100%;
+      transform: translate(-50%, -50%) scale(1.12);
+      opacity: 0.42;
+      filter: saturate(1.12) contrast(1.06);
+      transition: opacity 1.1s ease, filter 1.1s ease;
+      pointer-events: none;
+    }
+    .hero.landed .hero-yt-frame {
+      opacity: 0.24;
+      filter: saturate(0.95) brightness(0.82);
+    }
+    .hero.video-off .hero-yt-frame {
+      opacity: 0;
+    }
+    .hero-yt-scrim {
+      position: absolute;
+      inset: 0;
+      background:
+        radial-gradient(ellipse 75% 60% at 50% 35%, rgba(8, 11, 18, 0.34) 0%, rgba(8, 11, 18, 0.82) 72%, #080b12 100%),
+        linear-gradient(180deg, rgba(8, 11, 18, 0.52) 0%, rgba(8, 11, 18, 0.28) 45%, #080b12 100%);
+      pointer-events: none;
+    }
+    .hero > .container {
+      position: relative;
+      z-index: 2;
+    }
+    .hero-stage-controls {
+      display: inline-flex;
+      align-items: center;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    .alt-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 12px;
+      border-radius: 999px;
+      background: rgba(11, 17, 30, 0.84);
+      border: 1px solid rgba(45, 212, 191, 0.34);
+      color: #a5f3fc;
+      font-size: 0.78rem;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      letter-spacing: 0.03em;
+    }
+    .drop-btn {
+      background: rgba(18, 25, 42, 0.86);
+      color: #dce7ff;
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      border-radius: 999px;
+      padding: 5px 12px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.16s;
+    }
+    .drop-btn:hover, .drop-btn.active {
+      border-color: var(--teal);
+      color: #041312;
+      background: var(--teal);
+    }
+    .landing-stage {
+      position: relative;
+      max-width: 860px;
+      margin: 0 auto;
+      min-height: 224px;
+      border-radius: 20px;
+      padding: 12px;
+      background: linear-gradient(145deg, rgba(45, 212, 191, 0.24), rgba(139, 92, 246, 0.18), rgba(10, 14, 24, 0.88));
+      box-shadow: 0 28px 80px rgba(0, 0, 0, 0.65);
+      overflow: hidden;
+    }
+    .landing-inner {
+      position: relative;
+      border-radius: 13px;
+      overflow: hidden;
+      background: radial-gradient(circle at 50% 15%, rgba(45, 212, 191, 0.16), rgba(8, 11, 18, 0.94) 70%);
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      min-height: 200px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .drop-capsule {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      pointer-events: none;
+      opacity: 1;
+      transform: translateY(-48px) scale(0.55);
+      transition: transform 1.65s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.45s ease;
+      z-index: 3;
+    }
+    .landing-stage.dropping .drop-capsule {
+      transform: translateY(0) scale(1);
+      opacity: 1;
+    }
+    .landing-stage.landed .drop-capsule {
+      transform: translateY(18px) scale(1.28);
+      opacity: 0;
+    }
+    .drop-pod {
+      width: 68px;
+      height: 68px;
+      border-radius: 50%;
+      background: radial-gradient(circle, rgba(45, 212, 191, 0.38), rgba(15, 23, 42, 0.95) 68%);
+      border: 2px solid var(--teal);
+      box-shadow: 0 0 42px rgba(45, 212, 191, 0.65), 0 -24px 36px rgba(251, 146, 60, 0.35);
+      display: grid;
+      place-items: center;
+    }
+    .drop-pod img { width: 42px; height: 42px; }
+    .shockwave {
+      position: absolute;
+      width: 64px;
+      height: 64px;
+      border-radius: 50%;
+      border: 2px solid rgba(45, 212, 191, 0.85);
+      opacity: 0;
+      transform: scale(0.3);
+      pointer-events: none;
+      z-index: 4;
+    }
+    .landing-stage.landed .shockwave {
+      animation: touchdownRing 0.95s ease-out forwards;
+    }
+    @keyframes touchdownRing {
+      0% { opacity: 0.95; transform: scale(0.4); }
+      100% { opacity: 0; transform: scale(11.5); }
+    }
+    .landing-ui {
+      width: 100%;
+      opacity: 0;
+      transform: scale(0.84) translateY(24px);
+      filter: blur(8px);
+      transition: opacity 0.65s ease, transform 0.72s cubic-bezier(0.16, 1, 0.3, 1), filter 0.6s ease;
+    }
+    .landing-stage.landed .landing-ui {
+      opacity: 1;
+      transform: scale(1) translateY(0);
+      filter: blur(0);
+    }
+    .landing-ui img {
+      display: block;
+      width: 100%;
+      max-height: 410px;
+      object-fit: contain;
+      background: #080b12;
+    }
+    .landing-win-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 14px;
+      background: rgba(10, 14, 24, 0.92);
+      border-top: 1px solid rgba(148, 163, 184, 0.14);
+      font-size: 0.76rem;
+      color: var(--muted);
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .win-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: #a5f3fc;
+      font-weight: 600;
+    }
+
+    /* Social Share & GitHub Star Marketing Hub */
+    .btn-star {
+      background: linear-gradient(135deg, #f59e0b, #fbbf24);
+      color: #1c1002;
+      box-shadow: 0 10px 28px rgba(245, 158, 11, 0.28);
+    }
+    .btn-linkedin {
+      background: linear-gradient(135deg, #0a66c2, #2589f5);
+      color: #ffffff;
+      box-shadow: 0 10px 26px rgba(10, 102, 194, 0.34);
+    }
+    .btn-reddit {
+      background: linear-gradient(135deg, #ff4500, #ff6a2b);
+      color: #ffffff;
+      box-shadow: 0 10px 26px rgba(255, 69, 0, 0.32);
+    }
+    .share-strip {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 10px;
+      margin-top: 16px;
+      padding-top: 14px;
+      border-top: 1px solid rgba(148, 163, 184, 0.14);
+    }
+    .share-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 8px 15px;
+      border-radius: 999px;
+      font-size: 0.82rem;
+      font-weight: 700;
+      text-decoration: none;
+      transition: transform 0.15s, filter 0.15s;
+    }
+    .share-pill:hover { transform: translateY(-2px); filter: brightness(1.08); }
+    .share-pill.li { background: #0a66c2; color: #fff; }
+    .share-pill.rd { background: #ff4500; color: #fff; }
+    .share-pill.gh { background: linear-gradient(135deg, #f59e0b, #fbbf24); color: #1c1002; }
+    .share-hub {
+      background: linear-gradient(145deg, rgba(16, 24, 42, 0.92), rgba(12, 18, 32, 0.95));
+      border: 1px solid rgba(45, 212, 191, 0.28);
+      border-radius: 22px;
+      padding: 32px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.48);
+    }
+    .share-quote-box {
+      background: rgba(8, 12, 21, 0.88);
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      border-radius: 14px;
+      padding: 18px 20px;
+      font-size: 0.92rem;
+      color: #dbe7ff;
+      text-align: left;
+      margin: 20px 0;
+      line-height: 1.65;
+    }
+    .sub-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-top: 16px;
+    }
+    .sub-pill {
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: rgba(255, 69, 0, 0.14);
+      border: 1px solid rgba(255, 106, 43, 0.42);
+      color: #ffd5c2;
+      text-decoration: none;
+      font-size: 0.8rem;
+      font-weight: 700;
+      transition: all 0.15s;
+    }
+    .sub-pill:hover {
+      background: #ff4500;
+      color: #fff;
+      transform: translateY(-1px);
+    }
+    .copy-toast {
+      display: inline-block;
+      margin-left: 10px;
+      font-size: 0.82rem;
+      color: var(--teal);
+      font-weight: 700;
+      opacity: 0;
+      transition: opacity 0.2s;
+    }
+    .copy-toast.show { opacity: 1; }
     .hero-emblem {
       width: 78px;
       height: 78px;
@@ -556,39 +849,40 @@
         <a href="#demo">Demo</a>
         <a href="#abilities">Abilities</a>
         <a href="#screenshots">Screenshots</a>
+        <a href="#share">Share</a>
         <a href="#install">Install</a>
-        <a href="https://github.com/scriptmaster/spacefall" target="_blank" rel="noopener">GitHub</a>
-        <a class="nav-cta" href="https://github.com/scriptmaster/spacefall/releases/download/v0.3.0/spacefall-setup.exe">
-          Download v0.3.0
-        </a>
+        <a href="https://github.com/scriptmaster/spacefall" target="_blank" rel="noopener">&#9733; Star on GitHub</a>
+        <!-- BRAND:DOWNLOAD_NAV --><a class="nav-cta" href="https://github.com/scriptmaster/spacefall/releases/download/v0.3.0/spacefall-setup.exe">Download v0.3.0</a><!-- /BRAND:DOWNLOAD_NAV -->
       </nav>
     </div>
   </header>
 
   <main>
     <!-- Hero -->
-    <section class="hero">
+    <section class="hero" id="heroSection">
+      <div class="hero-yt-wrap" aria-hidden="true">
+        <!-- BRAND:HERO_YT_BG --><iframe class="hero-yt-frame" src="https://www.youtube-nocookie.com/embed/dOoHArAzdug?autoplay=1&amp;mute=1&amp;loop=1&amp;playlist=dOoHArAzdug&amp;controls=0&amp;showinfo=0&amp;rel=0&amp;modestbranding=1&amp;iv_load_policy=3&amp;playsinline=1&amp;start=18" title="Spacefall stratosphere jump background" frameborder="0" allow="autoplay; encrypted-media; picture-in-picture" referrerpolicy="strict-origin-when-cross-origin" tabindex="-1"></iframe><!-- /BRAND:HERO_YT_BG -->
+        <div class="hero-yt-scrim"></div>
+      </div>
+
       <div class="container">
         <img class="hero-emblem" src="./favicon.svg" alt="Spacefall Orbital Emblem" />
         <div class="pill-badge">
           <span class="pill-dot"></span>
-          v0.3.0 &bull; 100% Pure Nim + Native Win32 &bull; Zero Electron / Zero Python
+          <!-- BRAND:VERSION_TAG -->v0.3.0<!-- /BRAND:VERSION_TAG --> &bull; 100% Pure Nim + Native Win32 &bull; Zero Electron / Zero Python
         </div>
-        <h1>1FPS Skydive alternative<br />Windows-only Agent in 1.3 MB.</h1>
-        <p class="lead">
-          Spacefall floats as a razor-minimal single bar on your second monitor, watches your active display,
-          acts silently while you're still talking, draws Skydive-style annotations directly on your desktop,
-          and warms up connections in the background for zero-freeze voice startup.
-        </p>
+        <h1><!-- BRAND:HERO_H1 -->1FPS Skydive alternative<br />Windows-only Agent in 1.3 MB.<!-- /BRAND:HERO_H1 --></h1>
+        <p class="lead"><!-- BRAND:HERO_DESC -->Spacefall floats as a razor-minimal single bar on your second monitor, watches your active display, acts silently while you're still talking, draws Skydive-style annotations directly on your desktop, and warms up connections in the background for zero-freeze voice startup.<!-- /BRAND:HERO_DESC --></p>
         <div class="hero-actions">
-          <a class="btn btn-primary" href="https://github.com/scriptmaster/spacefall/releases/download/v0.3.0/spacefall-setup.exe">
-            &#11015; Download Windows Installer (v0.3.0)
+          <!-- BRAND:DOWNLOAD_HERO --><a class="btn btn-primary" href="https://github.com/scriptmaster/spacefall/releases/download/v0.3.0/spacefall-setup.exe">&#11015; Download Windows Installer (v0.3.0)</a><!-- /BRAND:DOWNLOAD_HERO -->
+          <a class="btn btn-star" href="https://github.com/scriptmaster/spacefall" target="_blank" rel="noopener">
+            &#9733; Star on GitHub
           </a>
-          <a class="btn btn-secondary" href="https://github.com/scriptmaster/spacefall" target="_blank" rel="noopener">
-            &#128279; GitHub Repository
+          <a class="btn btn-secondary" href="#share">
+            &#128640; 1-Click Share (LinkedIn / Reddit)
           </a>
           <a class="btn btn-secondary" href="#demo">
-            &#9654; Watch Demo Video
+            &#9654; Watch Demo
           </a>
         </div>
 
@@ -607,12 +901,35 @@
           </div>
           <div class="stat-box">
             <div class="stat-val">36 Currencies</div>
-            <div class="stat-lbl">Stacked Usage &amp; Live Billing</div>
+            <div class="stat-lbl">Subtle Stacked Token Tracker</div>
           </div>
         </div>
 
-        <div class="hero-shot">
-          <img src="./assets/shot-01-hud-minimal.png?v=0.3.1" alt="Spacefall minimal chromeless single-bar HUD floating on Monitor 2" />
+        <div class="hero-stage-controls">
+          <span class="alt-pill" id="altReadout">ALT 128,100 ft &bull; EDGE OF SPACE</span>
+          <button class="drop-btn" id="replayDropBtn" type="button">&#129666; Replay Spacefall Landing</button>
+          <button class="drop-btn active" data-hero-img="./assets/shot-02-badge-2cur.png?v=0.3.3" type="button">Subtle Tokens HUD</button>
+          <button class="drop-btn" data-hero-img="./assets/shot-01-hud-minimal.png?v=0.3.3" type="button">Minimal Bar</button>
+          <button class="drop-btn" data-hero-img="./assets/shot-09-annotations.png?v=0.3.3" type="button">Skydive Annotations</button>
+          <button class="drop-btn" data-hero-img="./assets/shot-06-settings-tab.png?v=0.3.3" type="button">Settings Drawer</button>
+          <button class="drop-btn" id="toggleSpaceVidBtn" type="button">Space Video: ON</button>
+        </div>
+
+        <div class="landing-stage" id="landingStage">
+          <div class="landing-inner">
+            <div class="drop-capsule" aria-hidden="true">
+              <div class="drop-pod"><img src="./favicon.svg" alt="" /></div>
+              <span style="font-size:0.82rem;font-weight:700;color:#99f6e4;letter-spacing:0.08em;">INCOMING SPACEFALL &rarr; WINDOWS 11</span>
+            </div>
+            <div class="shockwave" aria-hidden="true"></div>
+            <div class="landing-ui">
+              <img id="heroPreviewImg" src="./assets/shot-02-badge-2cur.png?v=0.3.3" alt="Spacefall landed onto Windows 11 desktop with subtle tokens badge" />
+              <div class="landing-win-bar">
+                <span class="win-badge">&#9679; Touchdown Confirmed &bull; Spacefall HUD Live on Windows</span>
+                <span>Backdrop: Red Bull Stratos Edge-of-Space Jump &rarr; Morphs into Spacefall UI on Landing</span>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     </section>
@@ -623,22 +940,25 @@
         <div class="sec-head">
           <div class="sec-kicker">Live Walkthrough &bull; v0.3.0</div>
           <h2>See Spacefall in Action</h2>
-          <p>Captured directly on a dual-monitor Windows 11 workstation — chromeless HUD, clockwise red marching-ants monitor switch, live Skydive desktop annotations, condensed currency badges, custom GDI+ tabbed drawer, and native installer.</p>
+          <p>Clean studio captures — chromeless HUD, clockwise red marching-ants monitor switch, live Skydive desktop annotations, subtle thin currency/token badges, custom GDI+ tabbed drawer, and custom GDI+ Windows installer.</p>
         </div>
         <div class="demo-shell">
-          <video id="demoVideo" controls autoplay muted loop playsinline poster="./assets/shot-09-annotations.png?v=0.3.1">
-            <source src="./assets/demo.mp4?v=0.3.1" type="video/mp4" />
+          <video id="demoVideo" controls autoplay muted loop playsinline poster="./assets/shot-09-annotations.png?v=0.3.3">
+            <source src="./assets/demo.mp4?v=0.3.3" type="video/mp4" />
           </video>
           <div class="chapter-bar">
             <button class="chap-btn active" data-time="0">1. Minimal Bar</button>
             <button class="chap-btn" data-time="2.3">2. Marching-Ants Switch</button>
             <button class="chap-btn" data-time="5.0">3. Desktop Annotations</button>
-            <button class="chap-btn" data-time="7.8">4. 2-Currency Stack</button>
-            <button class="chap-btn" data-time="9.8">5. 1-Currency Stack</button>
+            <button class="chap-btn" data-time="7.8">4. Subtle 2-Currency</button>
+            <button class="chap-btn" data-time="9.8">5. Subtle 1-Currency</button>
             <button class="chap-btn" data-time="11.6">6. Tokens Only</button>
             <button class="chap-btn" data-time="13.4">7. Activity Tab</button>
             <button class="chap-btn" data-time="15.7">8. Settings Tab</button>
-            <button class="chap-btn" data-time="18.3">9. Native Installer</button>
+            <button class="chap-btn" data-time="18.3">9. Custom GDI+ Installer</button>
+          </div>
+          <div class="share-strip">
+            <!-- BRAND:DEMO_SHARE_STRIP --><a class="share-pill li" href="https://www.linkedin.com/feed/?shareActive=true&amp;text=Just%20dropped%20Spacefall%20%E2%80%94%20a%201.3%20MB%20chromeless%201FPS%20Skydive%20alternative%20for%20Windows%20that%20watches%20your%20screen%2C%20acts%20while%20you%20speak%2C%20and%20annotates%20your%20desktop%20live.%0A%0AWatch%20the%20live%20demo%3A%20https%3A%2F%2Fspacefall.emeraldai.cloud%2F%23demo%0AStar%20on%20GitHub%3A%20https%3A%2F%2Fgithub.com%2Fscriptmaster%2Fspacefall%0A%0A%23Spacefall%20%23AIAgents%20%23GeminiLive%20%23AI%20%23VoiceAI%20%23Windows%20%23OpenSource%20%23DesktopAgent%20%23Skydive%20%23NimLang%20%23BuildInPublic%20%23Productivity" target="_blank" rel="noopener">in Share Demo on LinkedIn</a><a class="share-pill rd" href="https://www.reddit.com/submit?url=https%3A%2F%2Fspacefall.emeraldai.cloud%2F%23demo&amp;title=Spacefall%20v0.3.0%20%E2%80%94%201FPS%20Skydive%20alternative%20%E2%80%94%20Windows-only%20Agent%20in%201.3%20MB.%20%28Open%20Source%29" target="_blank" rel="noopener">Post Demo on Reddit</a><a class="share-pill gh" href="https://github.com/scriptmaster/spacefall" target="_blank" rel="noopener">&#9733; Star on GitHub</a><!-- /BRAND:DEMO_SHARE_STRIP -->
           </div>
         </div>
       </div>
@@ -685,7 +1005,7 @@
           <div class="card">
             <div class="card-icon rose">&#128421;</div>
             <h3>EDID Monitor Names &amp; Marching Ants</h3>
-            <p>Reads real hardware PnP IDs and EDID friendly names (e.g. <code>LEN67DD (L24-4C)</code>, <code>AUOED8F</code>) via <code>QueryDisplayConfig</code>. Switching monitors updates the title and flashes a 3-second click-through red marching-ants border.</p>
+            <p>Reads real hardware PnP IDs and EDID friendly names across multi-monitor setups via <code>QueryDisplayConfig</code>. Switching monitors updates the title and flashes a 3-second click-through red marching-ants border.</p>
             <div class="tag-row"><span class="mini-tag">QueryDisplayConfig</span><span class="mini-tag">Ctrl+Alt+M</span><span class="mini-tag">Click-Through</span></div>
           </div>
 
@@ -698,9 +1018,9 @@
 
           <div class="card">
             <div class="card-icon violet">&#128176;</div>
-            <h3>36-Currency Live Billing &amp; Condensed Badge</h3>
-            <p>Tracks Vertex AI <code>usageMetadata</code> per completed turn, refreshes per minute &amp; on right-click, offers Recent + Other currencies submenus (0–2 max), and stacks Impact-condensed currency over tokens beside the mic.</p>
-            <div class="tag-row"><span class="mini-tag">0 / 1 / 2 Currencies</span><span class="mini-tag">Impact Condensed</span><span class="mini-tag">₹ / $ / €</span></div>
+            <h3>36-Currency Live Billing &amp; Subtle Token Badge</h3>
+            <p>Tracks Vertex AI <code>usageMetadata</code> per completed turn, refreshes per minute &amp; on right-click, offers Recent + Other currencies submenus (0–2 max), and displays a thin muted currency/tokens readout beside the mic — click it to open Settings.</p>
+            <div class="tag-row"><span class="mini-tag">0 / 1 / 2 Currencies</span><span class="mini-tag">Click to Settings</span><span class="mini-tag">₹ / $ / €</span></div>
           </div>
 
           <div class="card">
@@ -730,56 +1050,56 @@
         </div>
 
         <div class="gallery-grid">
-          <div class="shot-card" data-caption="Minimal single-bar chromeless HUD (560×54 px) collapsed by default on Monitor 2 showing the full hardware monitor name LEN67DD (L24-4C).">
-            <div class="shot-img-wrap"><img src="./assets/shot-01-hud-minimal.png?v=0.3.1" alt="Minimal chromeless single-bar HUD" loading="lazy" /></div>
+          <div class="shot-card" data-caption="Minimal single-bar chromeless HUD (560×54 px) collapsed by default with Spacefall orbital emblem, clean prompt input, and glowing mic button.">
+            <div class="shot-img-wrap"><img src="./assets/shot-01-hud-minimal.png?v=0.3.3" alt="Minimal chromeless single-bar HUD" loading="lazy" /></div>
             <div class="shot-meta">
               <h4>1. Minimal Chromeless Single-Bar HUD</h4>
               <p>Collapsed by default: Spacefall orbital icon, seamless borderless textbox, and glowing mic button.</p>
             </div>
           </div>
 
-          <div class="shot-card" data-caption="Switching monitors (Ctrl+Alt+M or right-click) updates the title/cue to Watching AUOED8F (1920x1080) and animates a 3-second click-through red marching-ants border.">
-            <div class="shot-img-wrap"><img src="./assets/shot-04-marching-ants.png?v=0.3.1" alt="Red marching-ants border during monitor switch" loading="lazy" /></div>
+          <div class="shot-card" data-caption="Switching monitors (Ctrl+Alt+M or right-click) updates the title/cue to Watching Monitor 2 (1920x1080) and animates a 3-second click-through red marching-ants border.">
+            <div class="shot-img-wrap"><img src="./assets/shot-04-marching-ants.png?v=0.3.3" alt="Red marching-ants border during monitor switch" loading="lazy" /></div>
             <div class="shot-meta">
               <h4>2. Red Marching-Ants Monitor Highlight</h4>
-              <p>3-second clockwise animated red border around the newly targeted monitor with updated EDID name.</p>
+              <p>3-second clockwise animated red border around the newly targeted monitor with updated display name.</p>
             </div>
           </div>
 
           <div class="shot-card" data-caption="Spacefall v0.3.0 draws live Skydive-style glowing boxes, cyan arrows, amber focus rings, and floating callout pills directly over your desktop using click-through per-pixel alpha GDI+ rendering.">
-            <div class="shot-img-wrap"><img src="./assets/shot-09-annotations.png?v=0.3.1" alt="Live Skydive-style desktop annotations overlay" loading="lazy" /></div>
+            <div class="shot-img-wrap"><img src="./assets/shot-09-annotations.png?v=0.3.3" alt="Live Skydive-style desktop annotations overlay" loading="lazy" /></div>
             <div class="shot-meta">
               <h4>3. Live Skydive Desktop Annotations (v0.3.0)</h4>
               <p>Click-through per-pixel alpha boxes, arrows, focus rings, and floating callout pills drawn right on your desktop.</p>
             </div>
           </div>
 
-          <div class="shot-card" data-caption="Condensed Impact stacked 2-currency badge (₹0.00 / $0.000 / 0t) with 1px horizontal padding and 0px vertical margin right beside the mic.">
-            <div class="shot-img-wrap"><img src="./assets/shot-02-badge-2cur.png?v=0.3.1" alt="2-currency condensed stacked badge beside mic" loading="lazy" /></div>
+          <div class="shot-card" data-caption="Minimal subtle 2-currency + tokens badge beside the mic with balanced vertical margins; click it anytime to open Settings.">
+            <div class="shot-img-wrap"><img src="./assets/shot-02-badge-2cur.png?v=0.3.3" alt="2-currency subtle stacked badge beside mic" loading="lazy" /></div>
             <div class="shot-meta">
-              <h4>4. Stacked 2-Currency + Tokens Badge</h4>
-              <p>Two active currencies (INR + USD) stacked over tokens in condensed Impact typography.</p>
+              <h4>4. Subtle 2-Currency + Tokens Badge</h4>
+              <p>Thin, softly muted currency and token counter beside the mic — click to open Settings.</p>
             </div>
           </div>
 
-          <div class="shot-card" data-caption="Condensed 1-currency mode (₹0.00 over 0t) filling the full 54px bar height with zero vertical margin.">
-            <div class="shot-img-wrap"><img src="./assets/shot-03-badge-1cur.png?v=0.3.1" alt="1-currency condensed stacked badge" loading="lazy" /></div>
+          <div class="shot-card" data-caption="Subtle 1-currency mode (₹0.00 over 0t) tucked cleanly beside the mic button.">
+            <div class="shot-img-wrap"><img src="./assets/shot-03-badge-1cur.png?v=0.3.3" alt="1-currency subtle stacked badge" loading="lazy" /></div>
             <div class="shot-meta">
-              <h4>5. Stacked 1-Currency + Tokens Badge</h4>
-              <p>Toggle any 1 currency from Recent or Other currencies for taller single-currency readability.</p>
+              <h4>5. Subtle 1-Currency + Tokens Badge</h4>
+              <p>Toggle any 1 currency from Recent or Other currencies for clean single-currency tracking.</p>
             </div>
           </div>
 
-          <div class="shot-card" data-caption="0-currency mode displaying bold tall tokens (0t) beside the mic while keeping maximum textbox width.">
-            <div class="shot-img-wrap"><img src="./assets/shot-08-badge-0cur.png?v=0.3.1" alt="0-currency tokens-only badge" loading="lazy" /></div>
+          <div class="shot-card" data-caption="0-currency mode displaying a subtle token count (0t) beside the mic while keeping maximum textbox width.">
+            <div class="shot-img-wrap"><img src="./assets/shot-08-badge-0cur.png?v=0.3.3" alt="0-currency tokens-only badge" loading="lazy" /></div>
             <div class="shot-meta">
               <h4>6. Tokens-Only Mode (0 Currencies)</h4>
-              <p>Uncheck both currencies to show bold tall token counts with minimal horizontal footprint.</p>
+              <p>Uncheck both currencies to display a subtle token readout with minimal horizontal footprint.</p>
             </div>
           </div>
 
           <div class="shot-card" data-caption="Double-clicking the Spacefall emblem expands the custom GDI+ rounded Activity drawer with pill quick-controls, circle buttons, and live transcript feed.">
-            <div class="shot-img-wrap"><img src="./assets/shot-05-drawer-open.png?v=0.3.1" alt="Expanded custom GDI+ Activity tab drawer" loading="lazy" /></div>
+            <div class="shot-img-wrap"><img src="./assets/shot-05-drawer-open.png?v=0.3.3" alt="Expanded custom GDI+ Activity tab drawer" loading="lazy" /></div>
             <div class="shot-meta">
               <h4>7. Custom GDI+ ( Activity ) Tab Drawer</h4>
               <p>Full rounded pill toggles, circle icon buttons, and scrollable dark-glass transcript feed.</p>
@@ -787,19 +1107,59 @@
           </div>
 
           <div class="shot-card" data-caption="Click the ( Settings ) pill tab right inside the drawer to sign in with Google, pick Organization, Billing Account, Project, Region, Microphone, or run setup commands — all custom GDI+ rounded cards.">
-            <div class="shot-img-wrap"><img src="./assets/shot-06-settings-tab.png?v=0.3.1" alt="Custom GDI+ Settings tab inside drawer" loading="lazy" /></div>
+            <div class="shot-img-wrap"><img src="./assets/shot-06-settings-tab.png?v=0.3.3" alt="Custom GDI+ Settings tab inside drawer" loading="lazy" /></div>
             <div class="shot-meta">
               <h4>8. Custom GDI+ ( Settings ) Tab Inside Drawer</h4>
               <p>Full rounded selector cards, pill auth switch, inline gcloud command runner, and Save &amp; Apply pill.</p>
             </div>
           </div>
 
-          <div class="shot-card" data-caption="Standalone pure-Nim native Windows Installer v0.3.0 with embedded spacefall.exe, COM shortcuts, and Add/Remove Programs uninstaller.">
-            <div class="shot-img-wrap"><img src="./assets/shot-07-installer.png?v=0.3.1" alt="Pure-Nim native Windows Installer v0.3.0" loading="lazy" /></div>
+          <div class="shot-card" data-caption="Custom GDI+ chromeless rounded Windows Installer matching the Spacefall HUD aesthetic and hero tagline from spacefall.yaml.">
+            <div class="shot-img-wrap"><img src="./assets/shot-07-installer.png?v=0.3.3" alt="Custom GDI+ chromeless Windows Installer" loading="lazy" /></div>
             <div class="shot-meta">
-              <h4>9. Pure-Nim Native Windows Installer (v0.3.0)</h4>
-              <p>Zero third-party installer frameworks — single-file setup with Start Menu/Desktop shortcuts and silent <code>/S</code> mode.</p>
+              <h4>9. Custom GDI+ Windows Installer</h4>
+              <p>Chromeless rounded installer matching the Spacefall bar with Start Menu/Desktop shortcuts and silent <code>/S</code> mode.</p>
             </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 1-Click Share & Star Marketing Hub -->
+    <section id="share">
+      <div class="container">
+        <div class="sec-head">
+          <div class="sec-kicker">Spread the Word &bull; Zero Typing Needed</div>
+          <h2>Share Spacefall in 1 Click &amp; Star on GitHub</h2>
+          <p>Love ultra-lightweight native AI tools? Help make Spacefall known — every link below already embeds the quote, live demo video link, GitHub repo, and trending hashtags. Just click and post!</p>
+        </div>
+
+        <div class="share-hub">
+          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:14px;">
+            <div>
+              <h3 style="font-size:1.25rem;margin-bottom:4px;">Ready-to-Post LinkedIn, Reddit &amp; GitHub Share Kit</h3>
+              <p style="color:var(--muted);font-size:0.9rem;">Click any platform below — the one-line hook, demo video jump link, GitHub link, and hashtags are pre-loaded for you.</p>
+            </div>
+            <a class="btn btn-star" href="https://github.com/scriptmaster/spacefall" target="_blank" rel="noopener">
+              &#9733; Star scriptmaster/spacefall on GitHub
+            </a>
+          </div>
+
+          <div class="share-quote-box" id="shareQuoteText">
+            <!-- BRAND:SHARE_PREVIEW_TEXT -->Just dropped Spacefall — a 1.3 MB chromeless 1FPS Skydive alternative for Windows that watches your screen, acts while you speak, and annotates your desktop live.<br /><br />Watch the live demo: https://spacefall.emeraldai.cloud/#demo<br />Star on GitHub: https://github.com/scriptmaster/spacefall<br /><br />#Spacefall #AIAgents #GeminiLive #AI #VoiceAI #Windows #OpenSource #DesktopAgent #Skydive #NimLang #BuildInPublic #Productivity<!-- /BRAND:SHARE_PREVIEW_TEXT -->
+          </div>
+
+          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:12px;">
+            <!-- BRAND:SHARE_LINKEDIN_BTN --><a class="btn btn-linkedin" href="https://www.linkedin.com/feed/?shareActive=true&amp;text=Just%20dropped%20Spacefall%20%E2%80%94%20a%201.3%20MB%20chromeless%201FPS%20Skydive%20alternative%20for%20Windows%20that%20watches%20your%20screen%2C%20acts%20while%20you%20speak%2C%20and%20annotates%20your%20desktop%20live.%0A%0AWatch%20the%20live%20demo%3A%20https%3A%2F%2Fspacefall.emeraldai.cloud%2F%23demo%0AStar%20on%20GitHub%3A%20https%3A%2F%2Fgithub.com%2Fscriptmaster%2Fspacefall%0A%0A%23Spacefall%20%23AIAgents%20%23GeminiLive%20%23AI%20%23VoiceAI%20%23Windows%20%23OpenSource%20%23DesktopAgent%20%23Skydive%20%23NimLang%20%23BuildInPublic%20%23Productivity" target="_blank" rel="noopener">in Share Video on LinkedIn (1-Click)</a><!-- /BRAND:SHARE_LINKEDIN_BTN -->
+            <!-- BRAND:SHARE_REDDIT_BTN --><a class="btn btn-reddit" href="https://www.reddit.com/submit?url=https%3A%2F%2Fspacefall.emeraldai.cloud%2F%23demo&amp;title=Spacefall%20v0.3.0%20%E2%80%94%201FPS%20Skydive%20alternative%20%E2%80%94%20Windows-only%20Agent%20in%201.3%20MB.%20%28Open%20Source%29" target="_blank" rel="noopener">&#128640; Post to Reddit (1-Click)</a><!-- /BRAND:SHARE_REDDIT_BTN -->
+            <!-- BRAND:SHARE_X_BTN --><a class="btn btn-secondary" href="https://twitter.com/intent/tweet?text=Just%20dropped%20Spacefall%20%E2%80%94%20a%201.3%20MB%20chromeless%201FPS%20Skydive%20alternative%20for%20Windows%20that%20watches%20your%20screen%2C%20acts%20while%20you%20speak%2C%20and%20annotates%20your%20desktop%20live.%20https%3A%2F%2Fspacefall.emeraldai.cloud%2F%23demo%20%E2%AD%90%20https%3A%2F%2Fgithub.com%2Fscriptmaster%2Fspacefall%20%23Spacefall%20%23AIAgents%20%23GeminiLive%20%23AI%20%23VoiceAI%20%23Windows%20%23OpenSource%20%23DesktopAgent%20%23Skydive%20%23NimLang%20%23BuildInPublic%20%23Productivity" target="_blank" rel="noopener">&#120143; Share on X</a><!-- /BRAND:SHARE_X_BTN -->
+            <button class="btn btn-secondary" id="copyPostBtn" type="button">&#128203; Copy Post Text</button>
+            <span class="copy-toast" id="copyToast">Copied!</span>
+          </div>
+
+          <div class="sub-row">
+            <span style="font-size:0.82rem;color:var(--muted);font-weight:600;margin-right:4px;">1-Click Post Directly to Reddit Communities:</span>
+            <!-- BRAND:REDDIT_SUBS --><a class="sub-pill" href="https://www.reddit.com/r/LocalLLaMA/submit?url=https%3A%2F%2Fspacefall.emeraldai.cloud%2F%23demo&amp;title=Spacefall%20v0.3.0%20%E2%80%94%201FPS%20Skydive%20alternative%20%E2%80%94%20Windows-only%20Agent%20in%201.3%20MB.%20%28Open%20Source%29" target="_blank" rel="noopener">r/LocalLLaMA</a><a class="sub-pill" href="https://www.reddit.com/r/SideProject/submit?url=https%3A%2F%2Fspacefall.emeraldai.cloud%2F%23demo&amp;title=Spacefall%20v0.3.0%20%E2%80%94%201FPS%20Skydive%20alternative%20%E2%80%94%20Windows-only%20Agent%20in%201.3%20MB.%20%28Open%20Source%29" target="_blank" rel="noopener">r/SideProject</a><a class="sub-pill" href="https://www.reddit.com/r/artificial/submit?url=https%3A%2F%2Fspacefall.emeraldai.cloud%2F%23demo&amp;title=Spacefall%20v0.3.0%20%E2%80%94%201FPS%20Skydive%20alternative%20%E2%80%94%20Windows-only%20Agent%20in%201.3%20MB.%20%28Open%20Source%29" target="_blank" rel="noopener">r/artificial</a><a class="sub-pill" href="https://www.reddit.com/r/windows/submit?url=https%3A%2F%2Fspacefall.emeraldai.cloud%2F%23demo&amp;title=Spacefall%20v0.3.0%20%E2%80%94%201FPS%20Skydive%20alternative%20%E2%80%94%20Windows-only%20Agent%20in%201.3%20MB.%20%28Open%20Source%29" target="_blank" rel="noopener">r/windows</a><a class="sub-pill" href="https://www.reddit.com/r/OpenSource/submit?url=https%3A%2F%2Fspacefall.emeraldai.cloud%2F%23demo&amp;title=Spacefall%20v0.3.0%20%E2%80%94%201FPS%20Skydive%20alternative%20%E2%80%94%20Windows-only%20Agent%20in%201.3%20MB.%20%28Open%20Source%29" target="_blank" rel="noopener">r/OpenSource</a><a class="sub-pill" href="https://www.reddit.com/r/nim/submit?url=https%3A%2F%2Fspacefall.emeraldai.cloud%2F%23demo&amp;title=Spacefall%20v0.3.0%20%E2%80%94%201FPS%20Skydive%20alternative%20%E2%80%94%20Windows-only%20Agent%20in%201.3%20MB.%20%28Open%20Source%29" target="_blank" rel="noopener">r/nim</a><!-- /BRAND:REDDIT_SUBS -->
           </div>
         </div>
       </div>
@@ -824,17 +1184,9 @@
 
         <div class="card">
           <div class="sec-kicker" style="text-align:left;margin-bottom:6px;">Get Started</div>
-          <h3>Install or Build from Pure Nim Source</h3>
-          <p>Download the pre-built <code>v0.3.0</code> Windows installer or compile directly from source with Nim 2.x:</p>
-          <pre>git clone https://github.com/scriptmaster/spacefall.git
-cd spacefall
-
-# Compile Spacefall (native Win32 app)
-nim c -d:release --app:gui -o:spacefall.exe src/spacefall.nim
-
-# Compile single-file native Windows installer
-nim c -d:release --app:gui -o:dist/spacefall-setup.exe installer/spacefall_setup.nim</pre>
-          <div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:18px;">
+          <h3>Download Installer or Build from Source</h3>
+          <p>Download the pre-built Windows installer directly, or compile and run <code>spacefall.exe</code> from source:</p>
+          <div style="display:flex;gap:12px;flex-wrap:wrap;margin:14px 0 18px;">
             <a class="btn btn-primary" href="https://github.com/scriptmaster/spacefall/releases/download/v0.3.0/spacefall-setup.exe">
               Download spacefall-setup.exe
             </a>
@@ -842,6 +1194,20 @@ nim c -d:release --app:gui -o:dist/spacefall-setup.exe installer/spacefall_setup
               Release Notes v0.3.0
             </a>
           </div>
+          <pre>git clone https://github.com/scriptmaster/spacefall.git
+cd spacefall
+
+# Compile Spacefall (native Win32 app)
+nim c -d:release --app:gui -o:spacefall.exe src/spacefall.nim
+
+# Run Spacefall directly
+.\spacefall.exe</pre>
+          <h4 style="margin-top:18px;margin-bottom:8px;font-size:0.95rem;color:#c7d6f5;">Want to compile the installer yourself? Here it is:</h4>
+          <pre># Compile single-file native Windows installer
+nim c -d:release --app:gui -o:dist/spacefall-setup.exe installer/spacefall_setup.nim
+
+# Launch the installer
+.\dist\spacefall-setup.exe</pre>
         </div>
       </div>
     </section>
@@ -851,7 +1217,7 @@ nim c -d:release --app:gui -o:dist/spacefall-setup.exe installer/spacefall_setup
     <div class="container footer-inner">
       <div class="brand" style="font-size:0.95rem;">
         <img src="./favicon.svg" alt="Spacefall icon" style="width:26px;height:26px;" />
-        <span>SPACEFALL v0.3.0</span>
+        <!-- BRAND:FOOTER_BRAND --><span>SPACEFALL v0.3.0</span><!-- /BRAND:FOOTER_BRAND -->
       </div>
       <div>Built 100% in Nim &amp; Native Windows API &bull; Hosted on EmeraldAI Cloud</div>
       <div class="footer-links">
@@ -871,6 +1237,73 @@ nim c -d:release --app:gui -o:dist/spacefall-setup.exe installer/spacefall_setup
   </div>
 
   <script>
+    // Spacefall stratosphere drop -> Windows HUD landing morph
+    const heroSection = document.getElementById('heroSection');
+    const landingStage = document.getElementById('landingStage');
+    const altReadout = document.getElementById('altReadout');
+    const replayDropBtn = document.getElementById('replayDropBtn');
+    const heroPreviewImg = document.getElementById('heroPreviewImg');
+    const toggleSpaceVidBtn = document.getElementById('toggleSpaceVidBtn');
+    let dropTimerIds = [];
+
+    function runSpacefallLanding() {
+      dropTimerIds.forEach(clearTimeout);
+      dropTimerIds = [];
+      heroSection.classList.remove('landed');
+      landingStage.classList.remove('dropping', 'landed');
+      altReadout.textContent = 'ALT 128,100 ft • EDGE OF SPACE';
+      void landingStage.offsetWidth;
+      landingStage.classList.add('dropping');
+
+      dropTimerIds.push(setTimeout(() => {
+        altReadout.textContent = 'ALT 68,400 ft • MACH 1.25 FREEFALL';
+      }, 450));
+      dropTimerIds.push(setTimeout(() => {
+        altReadout.textContent = 'ALT 8,200 ft • CHUTE DEPLOYED';
+      }, 1050));
+      dropTimerIds.push(setTimeout(() => {
+        altReadout.textContent = 'ALT 0 ft • LANDED ON WINDOWS 11';
+        landingStage.classList.add('landed');
+        heroSection.classList.add('landed');
+      }, 1650));
+    }
+    runSpacefallLanding();
+    if (replayDropBtn) replayDropBtn.addEventListener('click', runSpacefallLanding);
+
+    document.querySelectorAll('.drop-btn[data-hero-img]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        heroPreviewImg.src = btn.dataset.heroImg;
+        document.querySelectorAll('.drop-btn[data-hero-img]').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        if (!landingStage.classList.contains('landed')) {
+          landingStage.classList.add('landed');
+          heroSection.classList.add('landed');
+          altReadout.textContent = 'ALT 0 ft • LANDED ON WINDOWS 11';
+        }
+      });
+    });
+
+    if (toggleSpaceVidBtn) {
+      toggleSpaceVidBtn.addEventListener('click', () => {
+        const off = heroSection.classList.toggle('video-off');
+        toggleSpaceVidBtn.textContent = off ? 'Space Video: OFF' : 'Space Video: ON';
+      });
+    }
+
+    // 1-Click copy ready share text
+    const copyPostBtn = document.getElementById('copyPostBtn');
+    const copyToast = document.getElementById('copyToast');
+    const shareQuoteText = document.getElementById('shareQuoteText');
+    if (copyPostBtn && shareQuoteText) {
+      copyPostBtn.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(shareQuoteText.innerText.trim());
+          copyToast.classList.add('show');
+          setTimeout(() => copyToast.classList.remove('show'), 2200);
+        } catch (e) {}
+      });
+    }
+
     // Video chapter seeker
     const vid = document.getElementById('demoVideo');
     const chapBtns = document.querySelectorAll('.chap-btn');

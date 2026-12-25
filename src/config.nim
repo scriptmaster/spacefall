@@ -14,7 +14,9 @@ type
     decimals*: int
 
   SpacefallConfig* = object
-    backend*: string            ## "vertex" (gcloud OAuth) or "apikey" (AI Studio key)
+    backend*: string            ## "vertex" (gcloud OAuth), "apikey" (AI Studio), or "local" (llama.cpp VLM)
+    localUrl*: string           ## Local OpenAI-compatible VLM URL (default http://127.0.0.1:8080)
+    localModel*: string         ## Local VLM model ID / HF GGUF repo
     project*: string
     location*: string
     apiVersion*: string
@@ -116,7 +118,9 @@ proc parseCurrencyList(raw: string): seq[string] =
 
 proc defaultConfig*(): SpacefallConfig =
   SpacefallConfig(
-    backend: "vertex",
+    backend: "local",
+    localUrl: "http://127.0.0.1:8080",
+    localModel: "ggml-org/Qwen2.5-VL-3B-Instruct-GGUF:Q4_K_M",
     project: "",
     location: "us-central1",
     apiVersion: "v1beta1",
@@ -228,6 +232,8 @@ show_usage_beside_mic=$32
 active_currencies=$33
 recent_currencies=$34
 debug_mode=$35
+local_url=$36
+local_model=$37
 """ % [
     cfg.backend,
     cfg.project,
@@ -263,7 +269,9 @@ debug_mode=$35
     $cfg.showUsageBesideMic,
     cfg.activeCurrencies.join(","),
     cfg.recentCurrencies.join(","),
-    $cfg.debugMode
+    $cfg.debugMode,
+    cfg.localUrl,
+    cfg.localModel
   ]
   try:
     let parent = parentDir(target)
@@ -293,6 +301,10 @@ proc loadConfig*(): SpacefallConfig =
         let v = line[eqIdx + 1 .. ^1].strip()
         case k
         of "backend": result.backend = v.toLowerAscii()
+        of "local_url":
+          if v.len > 0: result.localUrl = v
+        of "local_model":
+          if v.len > 0: result.localModel = v
         of "project": result.project = v
         of "location": result.location = v
         of "api_version": result.apiVersion = v
@@ -368,6 +380,12 @@ proc loadConfig*(): SpacefallConfig =
   let envKey = getEnv("GEMINI_API_KEY", "")
   if envKey.len > 0 and result.apiKey.len == 0: result.apiKey = envKey
 
+  # Default to Local VLM ($0) if Gemini Live / Vertex AI is not configured yet (first start or no config)
+  if result.backend == "vertex" and result.project.len == 0 and result.billingAccountId.len == 0:
+    result.backend = "local"
+  elif result.backend == "apikey" and result.apiKey.len == 0:
+    result.backend = "local"
+
   # CLI flag overrides
   for kind, key, val in getopt():
     if kind in {cmdLongOption, cmdShortOption}:
@@ -386,8 +404,10 @@ proc loadConfig*(): SpacefallConfig =
       else: discard
 
 proc needsOnboarding*(cfg: SpacefallConfig): bool =
-  ## True when no billing account (for Vertex AI) and no API key has been configured yet.
-  if cfg.backend == "apikey":
+  ## True when no backend is configured yet (Local VLM works out-of-the-box at $0).
+  if cfg.backend == "local":
+    return false
+  elif cfg.backend == "apikey":
     return cfg.apiKey.strip().len == 0
   else:
     return cfg.billingAccountId.strip().len == 0 and cfg.apiKey.strip().len == 0

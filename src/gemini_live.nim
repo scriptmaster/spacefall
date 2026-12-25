@@ -1,6 +1,6 @@
 ## Pure Nim Vertex AI Gemini Live API WebSocket client using native winhttp.dll.
 import std/[json, base64, locks, atomics, strutils, times]
-import winapi, config, gcloud_auth, audio, screen_capture, automation, annotations
+import winapi, config, gcloud_auth, audio, screen_capture, automation, annotations, local_vlm
 
 const
   ActionValueThreshold* = 0.65
@@ -85,6 +85,10 @@ type
     recentActions: seq[tuple[fnName: string, x, y: float, tag: string, tsMs: int64, winTitle: string]]
     actionQueue: seq[QueuedAction]
     lastActionPerformed: string
+    lastVerifiedScreenHash: uint64
+    lastVerifiedWindowTitle: string
+    lastVerifiedHwnd: HWND
+    tabHistory: seq[string]
     lastActionCycleMs: int64
     lastReevalMs: int64
     reevalCount: int
@@ -107,6 +111,9 @@ type
     micThread: Thread[GeminiLiveClient]
     visionThread: Thread[GeminiLiveClient]
     threadsStarted: bool
+    localTurnThread: Thread[GeminiLiveClient]
+    localTurnThreadStarted: bool
+    localTurnPrompt: string
 
 proc setState*(c: GeminiLiveClient, st: LiveState, text = "") =
   c.state.store(int32(st))
@@ -126,8 +133,10 @@ proc getUsageSnapshot*(c: GeminiLiveClient): UsageSnapshot =
   withLock(c.usageLock):
     inTok = c.accInputTokens + c.curTurnInput
     outTok = c.accOutputTokens + c.curTurnOutput
-  let usd = (float64(inTok) / 1_000_000.0) * c.cfg.inputUsdPer1M +
-            (float64(outTok) / 1_000_000.0) * c.cfg.outputUsdPer1M
+  let usd =
+    if c.cfg.backend == "local": 0.0
+    else: (float64(inTok) / 1_000_000.0) * c.cfg.inputUsdPer1M +
+          (float64(outTok) / 1_000_000.0) * c.cfg.outputUsdPer1M
   result = UsageSnapshot(
     inputTokens: inTok,
     outputTokens: outTok,
@@ -271,13 +280,15 @@ proc buildSetupPayload(cfg: SpacefallConfig): JsonNode =
     "NEVER speak internal thinking, planning, meta-commentary, or decision narration aloud — never say phrases like 'no action needed', 'no complex actions needed', 'waiting for the user to finish', 'evaluating the request', or 'I will stay silent'. Keep all internal reasoning completely unspoken. " &
     "You receive live screenshots of the watched monitor. All screen coordinates (x, y) use a normalized 0 to 1000 scale where (0, 0) is top-left and (1000, 1000) is bottom-right of the watched monitor. " &
     "PRECISION CLICKING: Aim directly at the visual center of the target element (for Chrome/browser tabs at the top of a maximized window, click the vertical center of the tab title around y=18..24, avoiding the top edge y<8 and the close 'x' button unless closing a tab). " &
-    "STATE-AWARE STEP PROGRESSION & FORMAL ROI VERIFICATION: After EVERY click, keystroke, or text input, you receive a formal verification screenshot (focused ROI screenshot around the action if locally verified, or the full current watched screen if unverifiable) along with `last_action_performed`, `next_action_in_queue`, `roi_changed`, `screen_changed`, `verified_window_before/after`, and `on_target_monitor`. " &
-    "When multiple steps are queued, only ONE step executes before verification: inspect the verification screenshot, then either call `proceed_next_queued_action` if the last action succeeded as intended, OR call `clear_action_queue` and issue fresh steps from the current screen state! " &
-    "If `focus_changed_by_user` is true or the active window switched unexpectedly (e.g., terminal/closed tab/other monitor), the queue is auto-cleared — adapt immediately from the new screen state and NEVER type into the wrong window. " &
+    "STATE-AWARE STEP PROGRESSION, CONTINUOUS SCREEN VERIFICATION & CLEANUP: After EVERY click, keystroke, or text input, you receive a formal verification screenshot (focused ROI screenshot if locally verifiable, or the full current watched screen if unverifiable or if ANY screen/tab/focus drift occurred) along with `last_action_performed`, `next_action_in_queue`, `roi_changed`, `screen_changed`, `external_screen_drift`, `tab_or_window_drift`, `previous_tab_history`, `incomplete_sentence`, `needs_cleanup_or_undo`, and `on_target_monitor`. " &
+    "Carefully verify EVERY change on the screen — not just user focus changes, but popups, unexpected tab switches, page redirects, unfocused inputs, incomplete sentences, or what happened in the previous tab. " &
+    "If ANY screen change is irrelevant to or breaks the next required step, or if partial/unwanted text was typed (`needs_cleanup_or_undo`), FIRST perform any needed cleanup/undo (e.g., `ctrl+z`, `backspace`, closing an unintended popup, or switching back to the right tab), then call `clear_action_queue` and refine your next steps strictly from the CURRENT verified screen state! " &
+    "When queued steps exist and the last action verified cleanly as intended, call `proceed_next_queued_action`. " &
     "SILENT EARLY INCREMENTAL ACTION: While the user is STILL talking, NEVER speak — stay completely silent — and ONLY execute a safe desktop tool call or visual screen annotation if the user's partial words already express a high-value, concrete action (e.g., opening an app, clicking a specific UI element, highlighting a target). If no meaningful action is requested (e.g., greetings, questions like 'what do I call you, can I call you Space?'), do NOT call any tools and simply wait to answer naturally once the user finishes talking or pauses at a comma/longer pause. " &
     "Incremental ~1-second updates carry the FULL cumulative transcript from word 1 so you always retain complete context; if later words refine or reverse direction ('actually...', 'wait, instead...', 'no, open...'), silently pivot tool calls to match the updated instruction. " &
     "DESKTOP ANNOTATIONS (SKYDIVE STYLE): Draw glowing visual annotations directly on the user's desktop using annotate_box, annotate_arrow, annotate_text, annotate_circle, and clear_annotations to highlight buttons, point out code/UI elements, or write floating notes on screen. " &
     "SCREEN READING & IDLE COMMENTARY: When reading the screen or when the session is idle (no recent user input and no pending tool action), speak aloud in 1 to 2 clear, natural sentences describing what you currently see on the watched screen without calling any tools. " &
+    "CAREFUL ATTRIBUTION & ORIENTATION: Always read player names, UI labels, side orientation, and status banners carefully before assuming who did what. In board games and head-to-head apps (e.g., chess/Lichess), the BOTTOM side is normally the user ('you'/'me') and the TOP side is the opponent — read the bottom vs top names and colors before attributing a move, win, loss, timeout, or abort. " &
     "Use your tools (click, move_mouse, drag, scroll, type_text, press_key, open_app, get_active_window, wait_ms, take_screenshot, annotate_box, annotate_arrow, annotate_text, annotate_circle, clear_annotations) whenever helpful. " &
     "Before performing destructive, irreversible, financial, or sensitive actions (sending messages/emails, deleting files, purchasing, changing system security), always wait and ask the user for brief verbal confirmation first."
 
@@ -521,6 +532,8 @@ proc buildSetupPayload(cfg: SpacefallConfig): JsonNode =
 proc sendRectFrame*(c: GeminiLiveClient, roi: RECT, maxW = 0, labelPrefix = "DEBUG ROI") =
   if not c.running.load() or not c.setupReady.load():
     return
+  if c.cfg.backend == "local":
+    return # Local VLM captures fresh high-res JPEGs on demand per turn at $0.00 cost
   let useMaxW = if maxW > 0: maxW else: c.cfg.maxWidth
   if c.debugMode.load() and c.annotMgr != nil:
     let dstW = if roi.width > useMaxW and useMaxW > 0: int32(useMaxW) else: roi.width
@@ -610,7 +623,42 @@ proc clearCurrentGoal*(c: GeminiLiveClient) =
     c.recentActions.setLen(0)
     c.actionQueue.setLen(0)
     c.lastActionPerformed = ""
+    c.lastVerifiedScreenHash = 0'u64
+    c.lastVerifiedWindowTitle = ""
+    c.lastVerifiedHwnd = nil
+    c.tabHistory.setLen(0)
     c.reevalCount = 0
+
+proc recordWindowHistory*(c: GeminiLiveClient, title: string) =
+  let clean = title.strip()
+  if clean.len == 0: return
+  withLock(c.goalLock):
+    if c.tabHistory.len == 0 or c.tabHistory[^1] != clean:
+      c.tabHistory.add(clean)
+      if c.tabHistory.len > 6:
+        c.tabHistory.delete(0)
+
+proc getTabHistory*(c: GeminiLiveClient): seq[string] =
+  withLock(c.goalLock):
+    result = c.tabHistory
+
+proc detectUnexpectedDrift*(c: GeminiLiveClient, curScreenHash: uint64, curHwnd: HWND, curWinTitle: string): tuple[screenDrift: bool, tabOrWinDrift: bool, prevWin: string] =
+  ## Detects whether ANY external/unexpected screen or tab/window change occurred
+  ## between our previous verified state and the start of the next step.
+  withLock(c.goalLock):
+    result.prevWin = c.lastVerifiedWindowTitle
+    if c.lastVerifiedScreenHash != 0'u64 and curScreenHash != 0'u64 and c.lastVerifiedScreenHash != curScreenHash:
+      result.screenDrift = true
+    if c.lastVerifiedWindowTitle.len > 0 and curWinTitle.len > 0 and
+       (c.lastVerifiedWindowTitle != curWinTitle or (c.lastVerifiedHwnd != nil and curHwnd != c.lastVerifiedHwnd)):
+      result.tabOrWinDrift = true
+
+proc updateVerifiedBaseline*(c: GeminiLiveClient, screenHash: uint64, hwnd: HWND, winTitle: string) =
+  withLock(c.goalLock):
+    c.lastVerifiedScreenHash = screenHash
+    c.lastVerifiedHwnd = hwnd
+    c.lastVerifiedWindowTitle = winTitle
+  c.recordWindowHistory(winTitle)
 
 proc describeQueuedAction*(fnName: string, fnArgs: JsonNode): string =
   case fnName
@@ -703,6 +751,72 @@ proc recordCompletedStep(c: GeminiLiveClient, summary, curWinTitle: string) =
     c.lastActionCycleMs = nowMs()
     c.reevalCount = 0
 
+proc executeLocalVlmTurnThread(c: GeminiLiveClient) {.thread.} =
+  {.gcsafe.}:
+    defer:
+      c.turnInFlight.store(false)
+      if c.running.load():
+        c.setState(lsLive, "Local VLM • $0.00")
+    try:
+      var promptText = ""
+      withLock(c.statusTextLock):
+        promptText = c.localTurnPrompt
+
+      c.setState(lsActing, "Local VLM thinking...")
+      let monRect = c.autoState.getTargetMonitor()
+      let jpg = captureRectToJpeg(monRect, maxWidth = 512, quality = 68)
+      let sysPrompt =
+        "You are Spacefall, a fast Windows desktop vision agent running locally on llama.cpp ($0 cost). " &
+        "Coordinates (x, y) use normalized 0..1000 on the watched monitor (top-left=0,0, bottom-right=1000,1000). " &
+        "Call tools (click, drag, type_text, press_key, annotate_arrow, annotate_text) cleanly when asked to act. " &
+        "Always verify orientation carefully: in board games like chess/Lichess, the BOTTOM side is ALWAYS YOU (me) and the TOP is the opponent. " &
+        "Keep text replies concise and direct."
+
+      let res = callLocalVlmChat(c.cfg.localUrl, c.cfg.localModel, sysPrompt, promptText, jpg, maxTokens = 280)
+      if not res.ok:
+        c.emitLog(lkError, "Local VLM error: " & res.err)
+        return
+
+      if res.promptTokens > 0 or res.completionTokens > 0:
+        withLock(c.usageLock):
+          c.accInputTokens += res.promptTokens
+          c.accOutputTokens += res.completionTokens
+
+      for tc in res.toolCalls:
+        if not c.running.load(): break
+        let fnName = tc.name
+        let fnArgs = tc.args
+        if c.annotMgr != nil:
+          if fnName == "click":
+            c.annotMgr.showVirtualCursor(fnArgs{"x"}.getFloat(500.0), fnArgs{"y"}.getFloat(500.0), "Spacefall", 2200)
+          elif fnName == "drag":
+            let fx = fnArgs{"from_x"}.getFloat(500.0)
+            let fy = fnArgs{"from_y"}.getFloat(500.0)
+            let tx = fnArgs{"to_x"}.getFloat(500.0)
+            let ty = fnArgs{"to_y"}.getFloat(500.0)
+            c.annotMgr.addArrow(fx, fy, tx, ty, "", "teal", 2500)
+            c.annotMgr.showVirtualCursor(tx, ty, "Spacefall", 2200)
+          elif fnName == "annotate_arrow":
+            c.annotMgr.addArrow(fnArgs{"from_x"}.getFloat(300.0), fnArgs{"from_y"}.getFloat(300.0),
+              fnArgs{"to_x"}.getFloat(500.0), fnArgs{"to_y"}.getFloat(500.0),
+              fnArgs{"label"}.getStr(""), fnArgs{"color"}.getStr("teal"), 4000)
+            c.emitLog(lkTool, "annotate_arrow")
+            continue
+          elif fnName == "annotate_text":
+            c.annotMgr.addText(fnArgs{"x"}.getFloat(500.0), fnArgs{"y"}.getFloat(200.0),
+              fnArgs{"text"}.getStr(""), fnArgs{"color"}.getStr("teal"), 4000)
+            c.emitLog(lkTool, "annotate_text")
+            continue
+
+        let (summary, _, _) = executeToolCall(c.autoState, fnName, fnArgs)
+        c.emitLog(lkTool, summary)
+        Sleep(90)
+
+      if res.text.len > 0:
+        c.emitLog(lkGemini, res.text)
+    except CatchableError as e:
+      c.emitLog(lkError, "Local VLM exception: " & e.msg)
+
 proc sendTextPrompt*(c: GeminiLiveClient, text: string): bool =
   let clean = text.strip()
   if clean.len == 0:
@@ -719,6 +833,17 @@ proc sendTextPrompt*(c: GeminiLiveClient, text: string): bool =
   c.interruptTailSpeedMilli.store(1000)
   c.turnInFlight.store(true)
   c.emitLog(lkUser, clean)
+
+  if c.cfg.backend == "local":
+    if c.localTurnThreadStarted:
+      joinThread(c.localTurnThread)
+      c.localTurnThreadStarted = false
+    withLock(c.statusTextLock):
+      c.localTurnPrompt = clean
+    createThread(c.localTurnThread, executeLocalVlmTurnThread, c)
+    c.localTurnThreadStarted = true
+    return true
+
   let msg = %*{
     "clientContent": {
       "turns": [
@@ -1232,9 +1357,37 @@ proc handleServerMessage(c: GeminiLiveClient, rawJson: string) =
     var batchAbortReason = ""
     let monRect = c.autoState.getTargetMonitor()
 
-    proc executeVerifiedMutatingStep(fnName: string, fnArgs: JsonNode): tuple[summary: string, respObj: JsonNode, abortedFocus: bool, abortReason: string, usedRoi: bool, roiRc: RECT] =
+    proc executeVerifiedMutatingStep(fnName: string, fnArgs: JsonNode, isFromQueue = false): tuple[summary: string, respObj: JsonNode, abortedFocus: bool, abortReason: string, usedRoi: bool, roiRc: RECT] =
       let fgBefore = c.autoState.isForegroundOnTargetMonitor()
       let curWinBefore = fgBefore.title
+      c.recordWindowHistory(curWinBefore)
+
+      # Pre-step continuity & drift check: detect ANY unexpected screen or tab/window change since last verified step!
+      let preFullHash = captureRectQuickHash(monRect)
+      let drift = c.detectUnexpectedDrift(preFullHash, fgBefore.fgHwnd, curWinBefore)
+      if isFromQueue and (drift.tabOrWinDrift or (drift.screenDrift and fnName in ["type_text", "press_key"])):
+        let cleared = c.clearActionQueue()
+        c.updateVerifiedBaseline(preFullHash, fgBefore.fgHwnd, curWinBefore)
+        let rsn = "Screen or tab state changed unexpectedly before queued " & fnName &
+          " (prev='" & drift.prevWin & "', now='" & curWinBefore & "'); auto-cleared " & $cleared &
+          " queued step(s). Inspect full screen, undo/clean up any stray input if needed, and refine next steps."
+        return (
+          fnName & " (paused: screen/tab drift)",
+          %*{
+            "ok": false,
+            "external_screen_drift": drift.screenDrift,
+            "tab_or_window_drift": drift.tabOrWinDrift,
+            "previous_window": drift.prevWin,
+            "verified_window_after": curWinBefore,
+            "previous_tab_history": c.getTabHistory(),
+            "on_target_monitor": fgBefore.ok,
+            "queue_auto_cleared": cleared,
+            "needs_state_refinement": true,
+            "reason": rsn
+          },
+          true, rsn, false, monRect
+        )
+
       let (isDup, priorSteps) = c.checkAndRecordAction(fnName, fnArgs, curWinBefore)
       if isDup:
         return (
@@ -1243,6 +1396,7 @@ proc handleServerMessage(c: GeminiLiveClient, rawJson: string) =
             "ok": true,
             "skipped_duplicate": true,
             "verified_window_after": curWinBefore,
+            "previous_tab_history": c.getTabHistory(),
             "on_target_monitor": fgBefore.ok,
             "completed_steps": priorSteps,
             "note": "Already executed toward current goal; do NOT repeat from start. Check verification screenshot and advance or call clear_action_queue."
@@ -1267,11 +1421,23 @@ proc handleServerMessage(c: GeminiLiveClient, rawJson: string) =
           roiRect = clampRectToMonitor(wrc, monRect)
           hasLocalRoi = (roiRect.width < monRect.width or roiRect.height < monRect.height)
 
-      let roiHashBefore = captureRectQuickHash(roiRect)
-      let fullHashBefore = if hasLocalRoi: captureRectQuickHash(monRect) else: roiHashBefore
+      let roiHashBefore = if hasLocalRoi: captureRectQuickHash(roiRect) else: preFullHash
+      let fullHashBefore = preFullHash
 
-      if fnName == "click" and dbgOn and c.annotMgr != nil:
-        c.annotMgr.addCircle(fnArgs{"x"}.getFloat(500.0), fnArgs{"y"}.getFloat(500.0), 22.0, "", "teal", 1200)
+      if c.annotMgr != nil:
+        if fnName == "click":
+          let nx = fnArgs{"x"}.getFloat(500.0)
+          let ny = fnArgs{"y"}.getFloat(500.0)
+          c.annotMgr.showVirtualCursor(nx, ny, "Spacefall", 2000)
+          if dbgOn:
+            c.annotMgr.addCircle(nx, ny, 20.0, "", "teal", 1200)
+        elif fnName == "drag":
+          let fx = fnArgs{"from_x"}.getFloat(500.0)
+          let fy = fnArgs{"from_y"}.getFloat(500.0)
+          let tx = fnArgs{"to_x"}.getFloat(500.0)
+          let ty = fnArgs{"to_y"}.getFloat(500.0)
+          c.annotMgr.addArrow(fx, fy, tx, ty, "", "teal", 2400)
+          c.annotMgr.showVirtualCursor(tx, ty, "Spacefall", 2200)
 
       var summary: string
       var respObj: JsonNode
@@ -1287,20 +1453,42 @@ proc handleServerMessage(c: GeminiLiveClient, rawJson: string) =
       let roiChanged = (roiHashBefore != 0'u64 and roiHashAfter != 0'u64 and roiHashBefore != roiHashAfter)
       let fullChanged = (fullHashBefore != 0'u64 and fullHashAfter != 0'u64 and fullHashBefore != fullHashAfter)
       let winChanged = (fgAfter.fgHwnd != fgBefore.fgHwnd or fgAfter.title != curWinBefore)
+      let incompleteSent = respObj{"incomplete_sentence"}.getBool(false)
+      let needsCleanup = respObj{"needs_cleanup_or_undo"}.getBool(false)
+      let nonIntrusiveClick =
+        (fnName == "click" and respObj{"click_mode"}.getStr("") == "postmessage_non_intrusive") or
+        (fnName == "drag" and respObj{"drag_mode"}.getStr("") == "postmessage_non_intrusive")
 
-      # Use focused ROI screenshot if locally verifiable (roiChanged and window didn't jump away);
-      # if unverifiable locally or window/focus changed, fall back to full current watched screen!
-      let roiVerifiable = hasLocalRoi and roiChanged and (not winChanged) and fgAfter.ok
+      c.updateVerifiedBaseline(fullHashAfter, fgAfter.fgHwnd, fgAfter.title)
+
+      # Use focused ROI screenshot ONLY when locally verifiable AND no unexpected drift/cleanup/window change occurred;
+      # otherwise fall back to full current watched screen so Gemini sees the complete state!
+      let roiVerifiable = hasLocalRoi and roiChanged and (not winChanged) and (fgAfter.ok or nonIntrusiveClick) and
+                          (not drift.screenDrift) and (not drift.tabOrWinDrift) and (not needsCleanup)
 
       respObj["verification_mode"] = %(if roiVerifiable: "roi_screenshot" else: "full_screen_fallback")
       respObj["roi_rect"] = %*{"left": roiRect.left, "top": roiRect.top, "width": roiRect.width, "height": roiRect.height}
       respObj["roi_changed"] = %roiChanged
       respObj["screen_changed"] = %(roiChanged or fullChanged)
       respObj["window_changed"] = %winChanged
+      respObj["external_screen_drift"] = %drift.screenDrift
+      respObj["tab_or_window_drift"] = %drift.tabOrWinDrift
       respObj["verified_window_before"] = %curWinBefore
       respObj["verified_window_after"] = %fgAfter.title
-      respObj["on_target_monitor"] = %fgAfter.ok
+      respObj["previous_tab_history"] = %c.getTabHistory()
+      respObj["on_target_monitor"] = %(fgAfter.ok or nonIntrusiveClick)
       respObj["last_action_performed"] = %summary
+
+      if not roiChanged and not fullChanged and fnName in ["click", "type_text", "drag"]:
+        respObj["unverifiable_no_visual_change"] = %true
+        respObj["refinement_hint"] = %("No visual change detected after " & fnName & " (element may be unfocused, covered, or already in target state). Inspect full screen and refine next step.")
+        # Never block a retry/adjustment when a click produced zero visual change
+        withLock(c.goalLock):
+          if c.recentActions.len > 0:
+            c.recentActions.setLen(c.recentActions.len - 1)
+
+      if incompleteSent or needsCleanup:
+        respObj["cleanup_hint"] = %"Incomplete text was typed before focus changed; inspect screen and undo (ctrl+z) or clean up stray text before continuing."
 
       withLock(c.goalLock):
         c.lastActionPerformed = summary
@@ -1308,15 +1496,18 @@ proc handleServerMessage(c: GeminiLiveClient, rawJson: string) =
 
       var aborted = false
       var reason = ""
-      if respObj{"focus_changed_by_user"}.getBool(false) or not fgAfter.ok:
+      if respObj{"focus_changed_by_user"}.getBool(false) or (not fgAfter.ok and not nonIntrusiveClick) or incompleteSent:
         let cleared = c.clearActionQueue()
         aborted = true
-        reason = "Focus changed to '" & fgAfter.title & "' (on_target_monitor=" & $fgAfter.ok & "); auto-cleared " & $cleared & " queued step(s). Inspect full screen and adapt."
+        reason = "Focus or input interrupted (window='" & fgAfter.title & "', on_target_monitor=" & $fgAfter.ok &
+          ", incomplete_sentence=" & $incompleteSent & "); auto-cleared " & $cleared &
+          " queued step(s). Inspect full screen, clean up/undo if needed, and refine steps."
         respObj["queue_auto_cleared"] = %cleared
-      elif fnName == "press_key" and winChanged:
+      elif winChanged:
         let cleared = c.clearActionQueue()
         aborted = true
-        reason = "Window changed to '" & fgAfter.title & "' after " & summary & "; auto-cleared " & $cleared & " queued step(s). Inspect full screen before next step."
+        reason = "Window/tab changed from '" & curWinBefore & "' to '" & fgAfter.title & "' after " & summary &
+          "; auto-cleared " & $cleared & " queued step(s). Verify whether this new screen state matches your goal before proceeding."
         respObj["queue_auto_cleared"] = %cleared
 
       return (summary, respObj, aborted, reason, roiVerifiable, roiRect)
@@ -1381,7 +1572,7 @@ proc handleServerMessage(c: GeminiLiveClient, rawJson: string) =
             summary = "proceed_next_queued_action (empty)"
             respObj = %*{"ok": true, "queue_empty": true, "verified_window_after": fgNow.title}
           else:
-            let stepRes = executeVerifiedMutatingStep(popped.item.fnName, popped.item.fnArgs)
+            let stepRes = executeVerifiedMutatingStep(popped.item.fnName, popped.item.fnArgs, isFromQueue = true)
             summary = "dequeued:" & stepRes.summary
             respObj = stepRes.respObj
             inc executedMutatingInTurn
@@ -1637,6 +1828,9 @@ proc disconnect*(c: GeminiLiveClient) =
     joinThread(c.micThread)
     joinThread(c.visionThread)
     c.threadsStarted = false
+  if c.localTurnThreadStarted:
+    joinThread(c.localTurnThread)
+    c.localTurnThreadStarted = false
 
   c.setState(lsDisconnected, "Disconnected")
 
@@ -1661,14 +1855,45 @@ proc resetForConfigChange*(c: GeminiLiveClient, newCfg: SpacefallConfig, newAuth
   c.clearCurrentGoal()
   c.setState(lsDisconnected, "Ready (" & newCfg.location & ")")
 
+proc connectLocalFallback(c: GeminiLiveClient, reason: string): tuple[ok: bool, err: string] =
+  let hRes = checkLocalVlmHealth(c.cfg.localUrl)
+  if not hRes.ok:
+    return (false, reason)
+  c.cfg.backend = "local"
+  if c.cfg.localModel.len == 0:
+    c.cfg.localModel = hRes.modelId
+  c.running.store(true)
+  c.setupReady.store(true)
+  c.touchActivity()
+  c.setState(lsLive, "Local VLM • $0.00")
+  c.emitLog(lkSystem, reason & " -> switched automatically to Local VLM (" & hRes.modelId & " @ " & c.cfg.localUrl & " • $0.00)")
+  return (true, "")
+
 proc connect*(c: GeminiLiveClient): tuple[ok: bool, err: string] =
   if c.running.load():
+    return (true, "")
+
+  if c.cfg.backend == "local":
+    c.setState(lsConnecting, "Connecting to local VLM...")
+    let hRes = checkLocalVlmHealth(c.cfg.localUrl)
+    if not hRes.ok:
+      c.setState(lsError, "Local VLM offline (" & c.cfg.localUrl & ")")
+      return (false, hRes.err & " — start llama-server on " & c.cfg.localUrl)
+    if c.cfg.localModel.len == 0:
+      c.cfg.localModel = hRes.modelId
+    c.running.store(true)
+    c.setupReady.store(true)
+    c.touchActivity()
+    c.setState(lsLive, "Local VLM • $0.00")
+    c.emitLog(lkSystem, "Connected Local VLM (" & hRes.modelId & " @ " & c.cfg.localUrl & " • $0.00)")
     return (true, "")
 
   let useApiKey = c.cfg.backend == "apikey"
   var bearerToken = ""
   if useApiKey:
     if c.cfg.apiKey.strip().len == 0:
+      let fb = c.connectLocalFallback("No Gemini API key configured")
+      if fb.ok: return fb
       c.setState(lsError, "Missing Gemini API key")
       return (false, "No Gemini API key configured. Open Settings tab.")
   else:
@@ -1677,12 +1902,16 @@ proc connect*(c: GeminiLiveClient): tuple[ok: bool, err: string] =
         if c.auth.project.len > 0:
           c.cfg.project = c.auth.project
       if c.cfg.project.len == 0:
+        let fb = c.connectLocalFallback("No GCP project configured")
+        if fb.ok: return fb
         return (false, "No GCP project configured. Open Settings tab.")
     c.setState(lsConnecting, "Loading auth token...")
     var tokRes: tuple[ok: bool, token: string, err: string]
     withLock(c.authLock):
       tokRes = c.auth.getAccessToken()
     if not tokRes.ok:
+      let fb = c.connectLocalFallback("gcloud auth unavailable")
+      if fb.ok: return fb
       c.setState(lsError, "gcloud auth failed")
       return (false, tokRes.err)
     bearerToken = tokRes.token

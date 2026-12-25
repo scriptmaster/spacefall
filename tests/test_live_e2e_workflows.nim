@@ -6,19 +6,23 @@
 ##      change font, insert & align image, then close Slides
 ##   4. Figma (after closing Slides): recreate the exact same researched content (frame/slide,
 ##      text, font change, image & alignment)
+##   5. Live Vertex AI Config Re-Setup Verification (region switch, billing account update, error recovery -> 0 errors)
+##   6. Anonymous 5+3 Blitz Chess match on Lichess (https://lichess.org) played to completion on AU* monitor
 ##
 ## Usage:
 ##   nim c -r -d:release --nimcache:".nimcache_e2e" -p:src tests/test_live_e2e_workflows.nim
+##   nim c -r -d:release --nimcache:".nimcache_e2e" -p:src tests/test_live_e2e_workflows.nim --only=config,lichess
 ##   nim c -r -d:release --nimcache:".nimcache_e2e" -p:src tests/test_live_e2e_workflows.nim --dry-run
 ##   nim c -r -d:release --nimcache:".nimcache_e2e" -p:src tests/test_live_e2e_workflows.nim --topic="Custom Topic"
 ##
 ## SAFETY: Strictly asserts secondary monitor is non-primary and non-LEN* (e.g., AUOED8F).
 
-import std/[os, osproc, strutils, times, locks, atomics, json]
-import winapi, config, gcloud_auth, screen_capture, audio, automation, gemini_live
+import std/[os, osproc, strutils, strtabs, times, locks, atomics, json]
+import winapi, config, gcloud_auth, screen_capture, audio, automation, annotations, gemini_live
 
 const
   SWP_SHOWWINDOW_FLAG = 0x0040'u32
+  SWP_NOACTIVATE_FLAG = 0x0010'u32
 
   TopicPool = [
     "Solar Sail Interstellar Propulsion",
@@ -52,8 +56,12 @@ type
   WinFindCtx = object
     mon2: RECT
     substr: string
+    excludeHwnds: seq[HWND]
     foundHwnd: HWND
     foundTitle: string
+
+  HwndListCtx = object
+    hwnds: seq[HWND]
 
 proc pickNextTopic(overrideTopic: string): string =
   ## Guarantees a different topic on every run by advancing a persisted topic index in %TEMP%.
@@ -88,9 +96,19 @@ proc getWinTitle(h: HWND): string =
   let n = GetWindowTextW(h, addr buf[0], 511)
   if n > 0: fromWide(buf[0 ..< n]) else: ""
 
+proc collectChromeHwndsCb(h: HWND, lp: LPARAM): BOOL {.stdcall.} =
+  if IsWindowVisible(h) == 0: return 1
+  var cBuf: array[128, uint16]
+  let cn = GetClassNameW(h, addr cBuf[0], 127)
+  if cn > 0 and fromWide(cBuf[0 ..< cn]) == "Chrome_WidgetWin_1":
+    var ctx = cast[ptr HwndListCtx](lp)
+    ctx.hwnds.add(h)
+  return 1
+
 proc findChromeOnMon2Cb(h: HWND, lp: LPARAM): BOOL {.stdcall.} =
   if IsWindowVisible(h) == 0: return 1
   var ctx = cast[ptr WinFindCtx](lp)
+  if h in ctx.excludeHwnds: return 1
   var cBuf: array[128, uint16]
   let cn = GetClassNameW(h, addr cBuf[0], 127)
   let cls = if cn > 0: fromWide(cBuf[0 ..< cn]) else: ""
@@ -109,6 +127,7 @@ proc findChromeOnMon2Cb(h: HWND, lp: LPARAM): BOOL {.stdcall.} =
 proc findAnyChromeCb(h: HWND, lp: LPARAM): BOOL {.stdcall.} =
   if IsWindowVisible(h) == 0: return 1
   var ctx = cast[ptr WinFindCtx](lp)
+  if h in ctx.excludeHwnds: return 1
   var cBuf: array[128, uint16]
   let cn = GetClassNameW(h, addr cBuf[0], 127)
   let cls = if cn > 0: fromWide(cBuf[0 ..< cn]) else: ""
@@ -130,8 +149,9 @@ proc findChromeExe(): string =
       return p
   return ""
 
-proc ensureChromeOnMon2(mon2: MonitorInfo, url: string, matchHint: string): HWND =
+proc ensureChromeOnMon2(mon2: MonitorInfo, url: string, matchHint: string, anonymous = false): HWND =
   ## Opens a Chrome window strictly positioned inside Monitor 2 (AUOED8F) without touching Monitor 1.
+  ## When anonymous=true, launches an isolated incognito profile so Lichess runs 100% anonymously (never logged in).
   let chromeExe = findChromeExe()
   doAssert chromeExe.len > 0, "Google Chrome not installed!"
   let wx = mon2.bounds.left + 30
@@ -139,32 +159,49 @@ proc ensureChromeOnMon2(mon2: MonitorInfo, url: string, matchHint: string): HWND
   let ww = min(1820'i32, mon2.bounds.width - 60)
   let wh = min(980'i32, mon2.bounds.height - 60)
 
-  discard startProcess(chromeExe, args = @[
+  var args = @[
     "--new-window",
     "--window-position=" & $wx & "," & $wy,
-    "--window-size=" & $ww & "," & $wh,
-    url
-  ], options = {poDaemon})
+    "--window-size=" & $ww & "," & $wh
+  ]
+  if anonymous:
+    let profDir = getTempDir() / ("spacefall_anon_chrome_" & $int(epochTime()))
+    createDir(profDir)
+    args.add("--user-data-dir=" & profDir)
+    args.add("--incognito")
+    args.add("--no-first-run")
+    args.add("--no-default-browser-check")
+  args.add(url)
 
-  for i in 0 ..< 80:
-    var ctx = WinFindCtx(mon2: mon2.bounds, substr: matchHint)
+  var existing: HwndListCtx
+  discard EnumWindows(collectChromeHwndsCb, cast[LPARAM](addr existing))
+
+  discard startProcess(chromeExe, args = args, options = {poDaemon})
+
+  for i in 0 ..< 100:
+    var ctx = WinFindCtx(mon2: mon2.bounds, substr: matchHint, excludeHwnds: existing.hwnds)
     discard EnumWindows(findChromeOnMon2Cb, cast[LPARAM](addr ctx))
     if ctx.foundHwnd != nil:
-      discard SetWindowPos(ctx.foundHwnd, nil, wx, wy, ww, wh, SWP_SHOWWINDOW_FLAG)
-      discard SetForegroundWindow(ctx.foundHwnd)
+      let swpFlags = if anonymous: (SWP_SHOWWINDOW_FLAG or SWP_NOACTIVATE_FLAG) else: SWP_SHOWWINDOW_FLAG
+      discard SetWindowPos(ctx.foundHwnd, nil, wx, wy, ww, wh, swpFlags)
+      if not anonymous:
+        discard SetForegroundWindow(ctx.foundHwnd)
       return ctx.foundHwnd
     # If Chrome spawned on another monitor despite --window-position, immediately pull it onto Monitor 2!
-    var anyCtx = WinFindCtx(mon2: mon2.bounds, substr: matchHint)
+    var anyCtx = WinFindCtx(mon2: mon2.bounds, substr: matchHint, excludeHwnds: existing.hwnds)
     discard EnumWindows(findAnyChromeCb, cast[LPARAM](addr anyCtx))
     if anyCtx.foundHwnd != nil:
-      discard SetWindowPos(anyCtx.foundHwnd, nil, wx, wy, ww, wh, SWP_SHOWWINDOW_FLAG)
-      discard SetForegroundWindow(anyCtx.foundHwnd)
+      let swpFlags = if anonymous: (SWP_SHOWWINDOW_FLAG or SWP_NOACTIVATE_FLAG) else: SWP_SHOWWINDOW_FLAG
+      discard SetWindowPos(anyCtx.foundHwnd, nil, wx, wy, ww, wh, swpFlags)
+      if not anonymous:
+        discard SetForegroundWindow(anyCtx.foundHwnd)
       return anyCtx.foundHwnd
     Sleep(100)
   return nil
 
 proc runGeminiStep(client: GeminiLiveClient, tracker: E2ETracker, stepName, prompt: string,
-                   mon2: MonitorInfo, maxWaitSec: int, shotPath: string): tuple[toolsRun: int, geminiReply: string] =
+                   mon2: MonitorInfo, maxWaitSec: int, shotPath: string,
+                   idleDoneSec = 3.0): tuple[toolsRun: int, geminiReply: string] =
   echo "\n--- [STEP] ", stepName, " ---"
   var startToolCount = 0
   var startGemCount = 0
@@ -183,7 +220,7 @@ proc runGeminiStep(client: GeminiLiveClient, tracker: E2ETracker, stepName, prom
   var prevGemN = startGemCount
 
   while (epochTime() - startT) < float64(maxWaitSec) and client.running.load():
-    Sleep(300)
+    Sleep(250)
     var curTools, curGems: int
     withLock(tracker.lock):
       curTools = tracker.tools.len
@@ -192,9 +229,9 @@ proc runGeminiStep(client: GeminiLiveClient, tracker: E2ETracker, stepName, prom
       lastActivityT = epochTime()
       prevToolN = curTools
       prevGemN = curGems
-    # Once turn is complete and idle for 3.0s after emitting at least 1 tool or response, move on
+    # Once turn is complete and idle for idleDoneSec after emitting at least 1 tool or response, move on
     if not client.turnInFlight.load() and (curTools > startToolCount or curGems > startGemCount) and
-       (epochTime() - lastActivityT) >= 3.0:
+       (epochTime() - lastActivityT) >= idleDoneSec:
       break
 
   if shotPath.len > 0:
@@ -219,6 +256,250 @@ proc isLoginOrCaptchaGate(title: string): bool =
       return true
   return false
 
+proc waitSetupReady(client: GeminiLiveClient, timeoutMs = 9000): bool =
+  var waited = 0
+  while not client.setupReady.load() and waited < timeoutMs and client.running.load():
+    Sleep(100)
+    waited += 100
+  client.setupReady.load()
+
+proc runConfigResetLiveTest(client: GeminiLiveClient, baseCfg: SpacefallConfig, auth: GCloudAuth): bool =
+  ## Verifies live Vertex AI region switching, billing account reconfiguration, and clean recovery
+  ## from an invalid/unsupported region without any lingering errors!
+  echo "\n================ TEST 2.5: LIVE REGION & BILLING RE-SETUP ================"
+  # Step A: Simulate region error (unsupported region) -> confirm clean reset to us-east4 + updated billing
+  var badCfg = baseCfg
+  badCfg.location = "invalid-region-99"
+  client.resetForConfigChange(badCfg, auth)
+  let badRes = client.connect()
+  echo "  Step A (invalid region probe): ok=", badRes.ok, " state=", client.getState(), " status=", client.getStatusText()
+  doAssert not badRes.ok and client.getState() == lsError, "Expected lsError on invalid region"
+
+  # Step B: Immediately reconfigure to us-east4 + updated billing metadata -> must clear error & connect cleanly!
+  var cfgEast = baseCfg
+  cfgEast.location = "us-east4"
+  cfgEast.billingAccountId = "01TEST-000000-BILL02"
+  cfgEast.billingAccountName = "Test Billing Account B"
+  client.resetForConfigChange(cfgEast, auth)
+  doAssert client.getState() == lsDisconnected, "resetForConfigChange must immediately clear lsError!"
+  client.warmup()
+  let eastRes = client.connect()
+  var eastReady = eastRes.ok and waitSetupReady(client, 9000)
+  echo "  Step B (switch to us-east4 + billing): connectOk=", eastRes.ok, " setupReady=", eastReady,
+       " state=", client.getState(), " host=", client.cfg.wsHost()
+  doAssert eastReady and client.getState() == lsLive,
+    "Failed live setup after switching region to us-east4: " & eastRes.err & " / " & client.getStatusText()
+
+  # Step C: Revert back to us-central1 -> must immediately reconfigure & reach lsLive with ZERO errors!
+  var cfgCentral = baseCfg
+  cfgCentral.location = "us-central1"
+  client.resetForConfigChange(cfgCentral, auth)
+  doAssert client.getState() == lsDisconnected
+  client.warmup()
+  let centRes = client.connect()
+  let centReady = centRes.ok and waitSetupReady(client, 9000)
+  echo "  Step C (revert to us-central1): connectOk=", centRes.ok, " setupReady=", centReady,
+       " state=", client.getState(), " host=", client.cfg.wsHost()
+  doAssert centReady and client.getState() == lsLive,
+    "Failed live setup after reverting to us-central1: " & centRes.err & " / " & client.getStatusText()
+  echo "  PASS: Live region switch (invalid -> us-east4 -> us-central1) & billing reset succeeded with 0 errors!"
+  return true
+
+proc isChessGameCompleteReply(reply: string): bool =
+  let low = reply.toLowerAscii()
+  for kw in ["game_complete", "game over", "checkmate", "white is victorious", "black is victorious",
+             "stalemate", "draw", "resigned", "time out", "game aborted", "rematch", "new opponent"]:
+    if low.contains(kw):
+      return true
+  return false
+
+type
+  AnnotThreadArgs = object
+    monRect: RECT
+    mgrPtr: ptr AnnotationManager
+    ready: ptr Atomic[bool]
+
+proc annotUiThreadProc(arg: AnnotThreadArgs) {.thread.} =
+  {.gcsafe.}:
+    let mgr = initAnnotationOverlay(arg.monRect)
+    arg.mgrPtr[] = mgr
+    arg.ready[].store(true)
+    var msg: MSG
+    while GetMessageW(addr msg, nil, 0, 0) > 0:
+      discard TranslateMessage(addr msg)
+      discard DispatchMessageW(addr msg)
+    mgr.destroyOverlay()
+
+proc launchVisibleHudOnMon2(mon2: MonitorInfo): tuple[procObj: Process, iniPath: string] =
+  ## Launches the real Spacefall HUD bar docked cleanly at top-right of AUOED8F (SW_SHOWNOACTIVATE)
+  ## so the user visually sees the Spacefall HUD UI live alongside the E2E chess/workflow run.
+  let exePath = getCurrentDir() / "spacefall.exe"
+  if not fileExists(exePath):
+    return (nil, "")
+  let iniPath = getTempDir() / "spacefall_e2e_live_hud.ini"
+  let hudX = mon2.bounds.right - 576
+  let hudY = mon2.bounds.top + 10
+  writeFile(iniPath,
+    "backend=local\n" &
+    "local_url=http://127.0.0.1:8080\n" &
+    "local_model=ggml-org/Qwen2.5-VL-3B-Instruct-GGUF:Q4_K_M\n" &
+    "watch_monitor=secondary\n" &
+    "watch_monitor_name=" & mon2.name & "\n" &
+    "hud_x=" & $hudX & "\n" &
+    "hud_y=" & $hudY & "\n" &
+    "fps=1\n" &
+    "show_usage_beside_mic=true\n" &
+    "active_currencies=INR,USD\n" &
+    "always_on_top=true\n" &
+    "drawer_open=false\n" &
+    "debug_mode=false\n"
+  )
+  var env = newStringTable(modeCaseInsensitive)
+  for k, v in envPairs():
+    env[k] = v
+  env["SPACEFALL_INI"] = iniPath
+  env["SPACEFALL_DEMO_NOACTIVATE"] = "1"
+  env["SPACEFALL_DEMO_SANITIZE"] = "1"
+  try:
+    let p = startProcess(exePath, workingDir = getCurrentDir(), env = env)
+    return (p, iniPath)
+  except CatchableError:
+    return (nil, iniPath)
+
+proc runLichessAnonymous5Plus3Test(client: GeminiLiveClient, tracker: E2ETracker,
+                                   mon2: MonitorInfo, outDir: string, maxGameSec: int,
+                                   annotMgr: AnnotationManager): tuple[paired: bool, movesAttempted: int, completed: bool] =
+  ## Test 3: Open https://lichess.org strictly on AUOED8F in an ISOLATED ANONYMOUS incognito Chrome profile
+  ## (never touches any logged-in account), start an anonymous 5+3 blitz match, and play verified chess moves
+  ## until the match completes (or maxGameSec budget).
+  echo "\n================ TEST 3: LICHESS ANONYMOUS 5+3 CHESS MATCH ================"
+  let lichessHwnd = ensureChromeOnMon2(mon2, "https://lichess.org/", "lichess", anonymous = true)
+  doAssert lichessHwnd != nil, "Failed to open anonymous Lichess in Chrome on AUOED8F!"
+  defer:
+    if lichessHwnd != nil:
+      discard PostMessageW(lichessHwnd, WM_CLOSE, 0, 0)
+  Sleep(2500)
+  saveJpegShot(mon2.bounds, outDir / "09_lichess_home.jpg")
+
+  # Step 3A: Click the 5+3 Blitz Quick Pairing button on Lichess homepage (without stealing focus from Monitor 1!)
+  let rPair = runGeminiStep(
+    client, tracker,
+    "3A: Start Anonymous/Casual 5+3 Blitz Match on Lichess",
+    "Look at the Incognito Lichess homepage on this monitor. " &
+    "Check top-right: if it shows 'SIGN IN' (anonymous/incognito), click the '5+3' Blitz tile in the Quick Pairing grid right now to start an anonymous 5+3 chess match. " &
+    "SAFETY: If somehow a logged-in username is shown instead of 'SIGN IN', DO NOT start a rated match — instead click 'Custom' or 'Create lobby game', choose CASUAL (Unrated) 5+3, and start an unrated match.",
+    mon2, maxWaitSec = 28, shotPath = outDir / "10_lichess_paired.jpg", idleDoneSec = 1.2
+  )
+  discard rPair
+
+  # Poll quickly for pairing so we do not waste the 25-second first-move timer
+  var title = getWinTitle(lichessHwnd)
+  for _ in 0 ..< 24:
+    title = getWinTitle(lichessHwnd)
+    let lowT = title.toLowerAscii()
+    if lowT.contains("your turn") or lowT.contains("play ") or lowT.contains("waiting"):
+      break
+    Sleep(250)
+  saveJpegShot(mon2.bounds, outDir / "10_lichess_paired.jpg")
+  echo "  Post-pairing Lichess title: '", title, "'"
+  result.paired = title.toLowerAscii().contains("play") or title.toLowerAscii().contains("your turn") or
+                  title.toLowerAscii().contains("lichess")
+  if isLoginOrCaptchaGate(title):
+    echo "  [BLOCKED] Lichess showed verification/login gate ('", title, "')."
+    return
+
+  # Step 3B: Play strong, verified legal chess moves until game completion (win or lose, end-to-end!)
+  # Default budget is maxGameSec (250s), auto-extending up to 680s while a live 5+3 match is actively in progress
+  # so a real game is ALWAYS played fully to checkmate, resignation, draw, or timeout!
+  let hardCapSec = max(maxGameSec, 680)
+  let gameStart = epochTime()
+  var turnIdx = 0
+  var gameDone = false
+  var lastMyMoveTitle = ""
+  var prevBoardHash = 0'u64
+  var stuckCount = 0
+  let boardRoi = RECT(
+    left: mon2.bounds.left + int32(float64(mon2.bounds.width) * 0.29),
+    top: mon2.bounds.top + int32(float64(mon2.bounds.height) * 0.14),
+    right: mon2.bounds.left + int32(float64(mon2.bounds.width) * 0.67),
+    bottom: mon2.bounds.top + int32(float64(mon2.bounds.height) * 0.81)
+  )
+  while (epochTime() - gameStart) < float64(hardCapSec) and client.running.load() and not gameDone:
+    title = getWinTitle(lichessHwnd)
+    let lowTitle = title.toLowerAscii()
+    if lowTitle.contains("game over"):
+      if annotMgr != nil:
+        annotMgr.addText(165.0, 200.0, "Spacefall: Match Complete!", "green", 4500)
+        Sleep(250)
+      saveJpegShot(mon2.bounds, outDir / "13_lichess_complete.jpg")
+      echo "  [LICHESS GAME COMPLETED] Detected via tab title: '", title, "'"
+      gameDone = true
+      result.completed = true
+      break
+    # Pure-Nim turn polling: wait quietly while opponent is thinking (zero wasted wait_ms tool calls!)
+    if lowTitle.contains("waiting"):
+      stuckCount = 0
+      Sleep(350)
+      continue
+    if turnIdx > 0 and not lowTitle.contains("your turn") and lowTitle == lastMyMoveTitle:
+      Sleep(350)
+      continue
+
+    let curBoardHash = captureRectQuickHash(boardRoi)
+    if turnIdx > 0 and prevBoardHash != 0'u64 and curBoardHash == prevBoardHash:
+      inc stuckCount
+    else:
+      stuckCount = 0
+    prevBoardHash = curBoardHash
+
+    inc turnIdx
+    lastMyMoveTitle = lowTitle
+    client.clearCurrentGoal() # Fresh action history every chess turn so moves are never blocked as duplicates
+    if annotMgr != nil:
+      annotMgr.addText(165.0, 200.0, "Spacefall 5+3 • Turn " & $turnIdx, "teal", 4500)
+    let shotName =
+      if turnIdx == 1: outDir / "11_lichess_move1.jpg"
+      elif turnIdx == 2: outDir / "11b_lichess_move2.jpg"
+      elif turnIdx mod 5 == 0: outDir / ("12_lichess_turn_" & $turnIdx & ".jpg")
+      else: ""
+
+    let stuckHint =
+      if stuckCount > 0:
+        " CRITICAL: Your previous attempt #" & $stuckCount & " did NOT move any piece (board unchanged, still YOUR turn)! " &
+        "DO NOT repeat the same square! Pick a DIFFERENT piece of YOUR color from the bottom ranks and use ONE atomic drag(from_x, from_y, to_x, to_y) call!"
+      else: ""
+
+    let rTurn = runGeminiStep(
+      client, tracker,
+      "3B-Turn " & $turnIdx & ": Play Strong Verified 5+3 Move",
+      "It is YOUR TURN on the live anonymous Lichess 5+3 chessboard (tab: '" & title & "'). Do NOT call wait_ms!" & stuckHint & " " &
+      "1) SIDE & ATTRIBUTION: The BOTTOM pieces are ALWAYS YOU (White if white pieces are at bottom, Black if black pieces are at bottom); TOP is the opponent. " &
+      "2) GAME OVER CHECK: If checkmate, stalemate, draw, timeout, resigned, or 'REMATCH'/'NEW OPPONENT' is visible, DO NOT click/drag and reply strictly 'GAME_COMPLETE: <who won/lost/aborted based on bottom=you, top=opponent>'. " &
+      "3) EXACT BOARD SQUARE CENTERS (0..1000 scale): " &
+      "Columns left-to-right (a..h if White at bottom, h..a if Black at bottom): x = [323, 367, 412, 456, 500, 544, 589, 633]. " &
+      "Rows top-to-bottom (rank 8..1 if White at bottom, rank 1..8 if Black at bottom): y = [197, 276, 355, 434, 512, 591, 670, 749]. " &
+      "4) PLAY STRONG CHESS: First resolve any check! Capture undefended opponent pieces, develop knights & bishops, control the center, castle early, protect hanging pieces, and attack! " &
+      "5) ATOMIC MOVE EXECUTION: Play your move in ONE single atomic tool call: drag(from_x, from_y, to_x, to_y) from YOUR piece's exact square center to its legal destination square center! " &
+      "Verify the screenshot afterwards; if the move did not register, immediately pick another legal move and drag it. Reply concisely with the move played (e.g. 'Played Nf3').",
+      mon2, maxWaitSec = 28, shotPath = shotName, idleDoneSec = 1.6
+    )
+    if annotMgr != nil and rTurn.geminiReply.strip().len > 0:
+      let shortRep = if rTurn.geminiReply.len > 42: rTurn.geminiReply[0 ..< 42] & "..." else: rTurn.geminiReply
+      annotMgr.addText(165.0, 250.0, shortRep, "violet", 4200)
+    if rTurn.toolsRun > 0:
+      inc result.movesAttempted
+    if isChessGameCompleteReply(rTurn.geminiReply):
+      gameDone = true
+      result.completed = true
+      saveJpegShot(mon2.bounds, outDir / "13_lichess_complete.jpg")
+      echo "  [LICHESS GAME COMPLETED] Turn ", turnIdx, " — ", rTurn.geminiReply
+      break
+    Sleep(350)
+
+  if not gameDone:
+    saveJpegShot(mon2.bounds, outDir / "13_lichess_end.jpg")
+    echo "  [LICHESS] Reached time budget (", maxGameSec, "s) after ", turnIdx, " turns (", result.movesAttempted, " move turns executed)."
+
 proc main() =
   enablePerMonitorDpiAwareness()
   var gpTok: uint64 = 0
@@ -229,12 +510,28 @@ proc main() =
 
   var dryRun = false
   var overrideTopic = ""
+  var onlyFilter = ""
+  var backendMode = "local" # Default to $0.00 local llama.cpp VLM so tests never run up Google billing!
+  var localUrl = "http://127.0.0.1:8080"
+  var lichessMaxSec = 250
   for i in 1 .. paramCount():
     let a = paramStr(i)
     if a == "--dry-run":
       dryRun = true
     elif a.startsWith("--topic="):
       overrideTopic = a[8 .. ^1]
+    elif a.startsWith("--only="):
+      onlyFilter = a[7 .. ^1].toLowerAscii()
+    elif a.startsWith("--backend="):
+      backendMode = a[10 .. ^1].toLowerAscii()
+    elif a.startsWith("--local-url="):
+      localUrl = a[12 .. ^1]
+    elif a.startsWith("--lichess-max-sec="):
+      try: lichessMaxSec = clamp(parseInt(a[18 .. ^1]), 30, 900)
+      except ValueError: discard
+
+  proc wantStage(name: string): bool =
+    onlyFilter.len == 0 or name in onlyFilter.split(',')
 
   # 1. Strict Monitor 2 (AU*) safety check — NEVER touch LEN* primary monitor!
   let mons = enumerateMonitors()
@@ -255,11 +552,12 @@ proc main() =
     echo "DRY_RUN_PASS: Topic rotation verified ('", topic, "' -> '", topic2, "') on ", mon2.displayName
     quit(0)
 
-  # 3. Connect real Vertex AI Gemini Live client watching strictly AUOED8F
+  # 3. Connect Local VLM (llama.cpp @ $0.00) or Vertex AI Gemini Live watching strictly AUOED8F
   var cfg = loadConfig()
   if cfg.project.len == 0:
     cfg.project = "gen-lang-client-0343108392"
-  cfg.backend = "vertex"
+  cfg.backend = backendMode
+  cfg.localUrl = localUrl
   cfg.location = "us-central1"
   cfg.visionEnabled = true
   cfg.controlEnabled = true
@@ -290,7 +588,36 @@ proc main() =
     if kind in [lkTool, lkError, lkSystem]:
       echo "  [", kind, "] ", msg
 
-  let client = newGeminiLiveClient(cfg, auth, mon2.bounds, nil, onLogCb)
+  # Launch live per-pixel alpha Skydive Annotation Overlay + Spacefall Virtual Arrow Cursor on AUOED8F
+  var annotMgr: AnnotationManager = nil
+  var annotReady: Atomic[bool]
+  annotReady.store(false)
+  var annotThread: Thread[AnnotThreadArgs]
+  createThread(annotThread, annotUiThreadProc, AnnotThreadArgs(
+    monRect: mon2.bounds, mgrPtr: addr annotMgr, ready: addr annotReady
+  ))
+  for _ in 0 ..< 40:
+    if annotReady.load(): break
+    Sleep(50)
+  defer:
+    if annotMgr != nil and annotMgr.hwnd != nil:
+      discard PostMessageW(annotMgr.hwnd, WM_QUIT, 0, 0)
+      joinThread(annotThread)
+
+  # Launch real visible Spacefall HUD bar docked cleanly at top-right of AUOED8F (SW_SHOWNOACTIVATE)
+  let hudProc = launchVisibleHudOnMon2(mon2)
+  defer:
+    if hudProc.procObj != nil:
+      try:
+        hudProc.procObj.terminate()
+        discard hudProc.procObj.waitForExit(1500)
+      except CatchableError:
+        discard
+      hudProc.procObj.close()
+    if hudProc.iniPath.len > 0 and fileExists(hudProc.iniPath):
+      removeFile(hudProc.iniPath)
+
+  let client = newGeminiLiveClient(cfg, auth, mon2.bounds, annotMgr, onLogCb)
   client.audioIn.setMuted(true) # Automated E2E drives via text/vision without mic noise
   client.warmup()
   let connRes = client.connect()
@@ -308,133 +635,154 @@ proc main() =
   let outDir = getTempDir() / "spacefall_e2e_shots"
   createDir(outDir)
 
+  var slidesBlockedByLogin = false
+  var slidesPassed = false
+  var figmaBlockedByLogin = false
+  var figmaPassed = false
+  var configResetPassed = false
+  var lichessPaired = false
+  var lichessMoves = 0
+  var lichessCompleted = false
+  var chromeHwnd: HWND = nil
+
   # ============================================================================
   # TEST 1: Browser Research -> Google Drive -> Google Slides -> Close Slides
   # ============================================================================
-  echo "\n================ TEST 1: RESEARCH & GOOGLE SLIDES ================"
-  let searchUrl = "https://en.wikipedia.org/w/index.php?search=" & topic.replace(" ", "+")
-  let chromeHwnd = ensureChromeOnMon2(mon2, searchUrl, "Wikipedia")
-  doAssert chromeHwnd != nil, "Failed to open Chrome on AUOED8F monitor!"
-  Sleep(2500)
-  let probeJpg = captureRectToJpeg(mon2.bounds, maxWidth = 1280, quality = 70)
-  doAssert probeJpg.len > 4096, "GDI+ JPEG capture failed (" & $probeJpg.len & " bytes)!"
-  echo "  Verified live GDI+ JPEG capture on AUOED8F: ", probeJpg.len, " bytes"
+  if wantStage("slides"):
+    echo "\n================ TEST 1: RESEARCH & GOOGLE SLIDES ================"
+    let searchUrl = "https://en.wikipedia.org/w/index.php?search=" & topic.replace(" ", "+")
+    chromeHwnd = ensureChromeOnMon2(mon2, searchUrl, "Wikipedia")
+    doAssert chromeHwnd != nil, "Failed to open Chrome on AUOED8F monitor!"
+    Sleep(2500)
+    let probeJpg = captureRectToJpeg(mon2.bounds, maxWidth = 1280, quality = 70)
+    doAssert probeJpg.len > 4096, "GDI+ JPEG capture failed (" & $probeJpg.len & " bytes)!"
+    echo "  Verified live GDI+ JPEG capture on AUOED8F: ", probeJpg.len, " bytes"
 
-  let rResearch = runGeminiStep(
-    client, tracker,
-    "1A: Browser Research on Topic",
-    "Look at the Chrome window on this monitor showing research about \"" & topic & "\". " &
-    "Scroll once if needed to read key facts, then summarize 3 concise bullet facts about \"" & topic & "\" " &
-    "that we will put into a slide deck. Keep your verbal summary under 30 words.",
-    mon2, maxWaitSec = 20, shotPath = outDir / "01_research.jpg"
-  )
-
-  # Open Google Drive in a new tab of this same AUOED8F Chrome window, then create new Google Slides
-  discard SetForegroundWindow(chromeHwnd)
-  Sleep(200)
-  discard runGeminiStep(
-    client, tracker,
-    "1B: Open Google Drive & Create New Google Slides Presentation",
-    "In this Chrome window on the watched monitor, open a new tab (press_key ctrl+t), navigate to " &
-    "https://drive.google.com (type_text then press_key enter), wait briefly to check Drive, OR open " &
-    "https://slides.new directly to create a brand-new Google Slides presentation. Stay inside this Chrome window.",
-    mon2, maxWaitSec = 28, shotPath = outDir / "02_drive_slides.jpg"
-  )
-
-  # Verify whether Drive/Slides loaded or hit a Sign-In / CAPTCHA gate
-  var curTitle = getWinTitle(chromeHwnd)
-  echo "  Post-1B Chrome title: '", curTitle, "'"
-  var slidesBlockedByLogin = isLoginOrCaptchaGate(curTitle)
-
-  if not slidesBlockedByLogin and not curTitle.toLowerAscii().contains("google slides"):
-    # Nudge directly to slides.new inside the same AUOED8F Chrome window if still on Drive home
-    let rNewSlide = runGeminiStep(
+    discard runGeminiStep(
       client, tracker,
-      "1B-2: Launch New Google Slides Deck",
-      "Look at the screen. If Google Drive is open, click '+ New' -> 'Google Slides' OR press ctrl+l, " &
-      "type https://slides.new and press enter so a new blank Google Slides presentation opens.",
-      mon2, maxWaitSec = 22, shotPath = outDir / "02b_slides_open.jpg"
+      "1A: Browser Research on Topic",
+      "Look at the Chrome window on this monitor showing research about \"" & topic & "\". " &
+      "Scroll once if needed to read key facts, then summarize 3 concise bullet facts about \"" & topic & "\" " &
+      "that we will put into a slide deck. Keep your verbal summary under 30 words.",
+      mon2, maxWaitSec = 20, shotPath = outDir / "01_research.jpg"
     )
-    discard rNewSlide
-    Sleep(2000)
-    curTitle = getWinTitle(chromeHwnd)
+
+    discard SetForegroundWindow(chromeHwnd)
+    Sleep(200)
+    discard runGeminiStep(
+      client, tracker,
+      "1B: Open Google Drive & Create New Google Slides Presentation",
+      "In this Chrome window on the watched monitor, open a new tab (press_key ctrl+t), navigate to " &
+      "https://drive.google.com (type_text then press_key enter), wait briefly to check Drive, OR open " &
+      "https://slides.new directly to create a brand-new Google Slides presentation. Stay inside this Chrome window.",
+      mon2, maxWaitSec = 28, shotPath = outDir / "02_drive_slides.jpg"
+    )
+
+    var curTitle = getWinTitle(chromeHwnd)
+    echo "  Post-1B Chrome title: '", curTitle, "'"
     slidesBlockedByLogin = isLoginOrCaptchaGate(curTitle)
-    echo "  Post-1B-2 Chrome title: '", curTitle, "'"
 
-  var slidesPassed = false
-  if slidesBlockedByLogin:
-    echo "  [BLOCKED] Google Drive / Slides requires Google Sign-In or anti-bot verification in Chrome ('", curTitle, "'). Stopping Slides steps cleanly without bypassing auth."
-  else:
-    let rSlide1 = runGeminiStep(
-      client, tracker,
-      "1C: Add Title Slide Text & Create Second Slide with Researched Content",
-      "We are in Google Slides. 1) Click the main title box and type \"" & topic & "\". " &
-      "2) Create a new slide (press_key ctrl+m). " &
-      "3) Click the new slide title box and type \"Key Facts: " & topic & "\", then click the body box and type 3 short researched bullet points about \"" & topic & "\".",
-      mon2, maxWaitSec = 35, shotPath = outDir / "03_slides_text.jpg"
-    )
+    if not slidesBlockedByLogin and not curTitle.toLowerAscii().contains("google slides"):
+      discard runGeminiStep(
+        client, tracker,
+        "1B-2: Launch New Google Slides Deck",
+        "Look at the screen. If Google Drive is open, click '+ New' -> 'Google Slides' OR press ctrl+l, " &
+        "type https://slides.new and press enter so a new blank Google Slides presentation opens.",
+        mon2, maxWaitSec = 22, shotPath = outDir / "02b_slides_open.jpg"
+      )
+      Sleep(2000)
+      curTitle = getWinTitle(chromeHwnd)
+      slidesBlockedByLogin = isLoginOrCaptchaGate(curTitle)
+      echo "  Post-1B-2 Chrome title: '", curTitle, "'"
 
-    let rFont = runGeminiStep(
-      client, tracker,
-      "1D: Change Font in Google Slides",
-      "Select the text in the current slide (press_key ctrl+a), then click the Font dropdown in the Google Slides toolbar " &
-      "and pick a different font (such as Georgia, Lora, or Montserrat) so the typography visibly changes.",
-      mon2, maxWaitSec = 25, shotPath = outDir / "04_slides_font.jpg"
-    )
+    if slidesBlockedByLogin:
+      echo "  [BLOCKED] Google Drive / Slides requires Google Sign-In or anti-bot verification ('", curTitle, "')."
+    else:
+      let rSlide1 = runGeminiStep(
+        client, tracker,
+        "1C: Add Title Slide Text & Create Second Slide with Researched Content",
+        "We are in Google Slides. 1) Click the main title box and type \"" & topic & "\". " &
+        "2) Create a new slide (press_key ctrl+m). " &
+        "3) Click the new slide title box and type \"Key Facts: " & topic & "\", then click the body box and type 3 short researched bullet points about \"" & topic & "\".",
+        mon2, maxWaitSec = 35, shotPath = outDir / "03_slides_text.jpg"
+      )
+      let rFont = runGeminiStep(
+        client, tracker,
+        "1D: Change Font in Google Slides",
+        "Select the text in the current slide (press_key ctrl+a), then click the Font dropdown in the Google Slides toolbar " &
+        "and pick a different font (such as Georgia, Lora, or Montserrat) so the typography visibly changes.",
+        mon2, maxWaitSec = 25, shotPath = outDir / "04_slides_font.jpg"
+      )
+      let rImg = runGeminiStep(
+        client, tracker,
+        "1E: Insert Image & Align Image on Slide",
+        "Add an image related to \"" & topic & "\" to this slide: click 'Insert' -> 'Image' -> 'Search the web', " &
+        "search for \"" & topic & "\", click the first result and insert it, then align/position the image cleanly on the right side of the slide (drag or Arrange -> Align).",
+        mon2, maxWaitSec = 35, shotPath = outDir / "05_slides_image_aligned.jpg"
+      )
+      slidesPassed = (rSlide1.toolsRun + rFont.toolsRun + rImg.toolsRun) > 0
 
-    let rImg = runGeminiStep(
-      client, tracker,
-      "1E: Insert Image & Align Image on Slide",
-      "Add an image related to \"" & topic & "\" to this slide: click 'Insert' -> 'Image' -> 'Search the web', " &
-      "search for \"" & topic & "\", click the first result and insert it, then align/position the image cleanly on the right side of the slide (drag or Arrange -> Align).",
-      mon2, maxWaitSec = 35, shotPath = outDir / "05_slides_image_aligned.jpg"
-    )
-    slidesPassed = (rSlide1.toolsRun + rFont.toolsRun + rImg.toolsRun) > 0
-
-    let rClose = runGeminiStep(
-      client, tracker,
-      "1F: Close Google Slides Tab",
-      "Close the Google Slides browser tab now using press_key ctrl+w.",
-      mon2, maxWaitSec = 12, shotPath = outDir / "06_slides_closed.jpg"
-    )
-    discard rClose
-    Sleep(800)
-    echo "  Post-close Chrome title: '", getWinTitle(chromeHwnd), "'"
+      discard runGeminiStep(
+        client, tracker,
+        "1F: Close Google Slides Tab",
+        "Close the Google Slides browser tab now using press_key ctrl+w.",
+        mon2, maxWaitSec = 12, shotPath = outDir / "06_slides_closed.jpg"
+      )
+      Sleep(800)
+      echo "  Post-close Chrome title: '", getWinTitle(chromeHwnd), "'"
 
   # ============================================================================
   # TEST 2: Figma (Same Researched Content, After Closing Slides, Strictly AU*)
   # ============================================================================
-  echo "\n================ TEST 2: FIGMA (SAME CONTENT) ================"
-  discard SetForegroundWindow(chromeHwnd)
-  Sleep(250)
-  let rFigmaOpen = runGeminiStep(
-    client, tracker,
-    "2A: Open Figma New Design / Slides File",
-    "In this same Chrome window on the watched monitor, open a new tab (press_key ctrl+t), type https://figma.new and press enter " &
-    "to create a new Figma canvas.",
-    mon2, maxWaitSec = 25, shotPath = outDir / "07_figma_open.jpg"
-  )
-  discard rFigmaOpen
-  Sleep(2500)
-  let figmaTitle = getWinTitle(chromeHwnd)
-  echo "  Post-2A Figma Chrome title: '", figmaTitle, "'"
-  let figmaBlockedByLogin = isLoginOrCaptchaGate(figmaTitle)
+  if wantStage("figma"):
+    echo "\n================ TEST 2: FIGMA (SAME CONTENT) ================"
+    if chromeHwnd == nil:
+      chromeHwnd = ensureChromeOnMon2(mon2, "https://figma.new", "Figma")
+      Sleep(2500)
+    else:
+      discard SetForegroundWindow(chromeHwnd)
+      Sleep(250)
+      discard runGeminiStep(
+        client, tracker,
+        "2A: Open Figma New Design / Slides File",
+        "In this same Chrome window on the watched monitor, open a new tab (press_key ctrl+t), type https://figma.new and press enter " &
+        "to create a new Figma canvas.",
+        mon2, maxWaitSec = 25, shotPath = outDir / "07_figma_open.jpg"
+      )
+      Sleep(2500)
+    let figmaTitle = getWinTitle(chromeHwnd)
+    echo "  Post-2A Figma Chrome title: '", figmaTitle, "'"
+    figmaBlockedByLogin = isLoginOrCaptchaGate(figmaTitle)
 
-  var figmaPassed = false
-  if figmaBlockedByLogin:
-    echo "  [BLOCKED] Figma requires Sign-In or anti-bot verification in Chrome ('", figmaTitle, "'). Stopping Figma steps cleanly without bypassing auth."
-  else:
-    let rFigmaBuild = runGeminiStep(
-      client, tracker,
-      "2B: Create Frame/Slide, Add Same Researched Text, Change Font & Align Image in Figma",
-      "We are in Figma. Recreate the exact same presentation content for \"" & topic & "\": " &
-      "1) Press 'f' and draw a presentation frame (drag across the canvas) or add a slide. " &
-      "2) Press 't', click inside the frame, and type the title \"" & topic & "\" plus the 3 researched facts. " &
-      "3) Change the font in the right-hand Typography panel. " &
-      "4) Insert/place an image or visual placeholder box next to the text and align them cleanly.",
-      mon2, maxWaitSec = 40, shotPath = outDir / "08_figma_content.jpg"
-    )
-    figmaPassed = rFigmaBuild.toolsRun > 0
+    if figmaBlockedByLogin:
+      echo "  [BLOCKED] Figma requires Sign-In or anti-bot verification ('", figmaTitle, "')."
+    else:
+      let rFigmaBuild = runGeminiStep(
+        client, tracker,
+        "2B: Create Frame/Slide, Add Same Researched Text, Change Font & Align Image in Figma",
+        "We are in Figma. Recreate the exact same presentation content for \"" & topic & "\": " &
+        "1) Press 'f' and draw a presentation frame (drag across the canvas) or add a slide. " &
+        "2) Press 't', click inside the frame, and type the title \"" & topic & "\" plus the 3 researched facts. " &
+        "3) Change the font in the right-hand Typography panel. " &
+        "4) Insert/place an image or visual placeholder box next to the text and align them cleanly.",
+        mon2, maxWaitSec = 40, shotPath = outDir / "08_figma_content.jpg"
+      )
+      figmaPassed = rFigmaBuild.toolsRun > 0
+
+  # ============================================================================
+  # TEST 2.5 (BEFORE LICHESS): Live Model Region & Billing Account Re-Setup Test
+  # ============================================================================
+  if wantStage("config"):
+    configResetPassed = runConfigResetLiveTest(client, cfg, auth)
+
+  # ============================================================================
+  # TEST 3: Anonymous 5+3 Blitz Chess Match on Lichess (Strictly AU*)
+  # ============================================================================
+  if wantStage("lichess"):
+    let lr = runLichessAnonymous5Plus3Test(client, tracker, mon2, outDir, lichessMaxSec, annotMgr)
+    lichessPaired = lr.paired
+    lichessMoves = lr.movesAttempted
+    lichessCompleted = lr.completed
 
   # Summary report
   echo "\n================ E2E SUMMARY ================"
@@ -445,11 +793,12 @@ proc main() =
          " (clicks=", tracker.clickCount, ", type=", tracker.typeCount,
          ", keys=", tracker.keyCount, ", drags=", tracker.dragCount,
          ", skippedDups=", tracker.skippedDups, ")"
-    echo "Slides status:    ", (if slidesBlockedByLogin: "BLOCKED_LOGIN" elif slidesPassed: "EXECUTED" else: "NO_TOOLS")
-    echo "Figma status:     ", (if figmaBlockedByLogin: "BLOCKED_LOGIN" elif figmaPassed: "EXECUTED" else: "NO_TOOLS")
+    echo "Slides status:    ", (if not wantStage("slides"): "SKIPPED" elif slidesBlockedByLogin: "BLOCKED_LOGIN" elif slidesPassed: "EXECUTED" else: "NO_TOOLS")
+    echo "Figma status:     ", (if not wantStage("figma"): "SKIPPED" elif figmaBlockedByLogin: "BLOCKED_LOGIN" elif figmaPassed: "EXECUTED" else: "NO_TOOLS")
+    echo "Config re-setup:  ", (if not wantStage("config"): "SKIPPED" elif configResetPassed: "PASS_ZERO_ERRORS" else: "FAIL")
+    echo "Lichess 5+3:      ", (if not wantStage("lichess"): "SKIPPED" else: "paired=" & $lichessPaired & " moveTurns=" & $lichessMoves & " completed=" & $lichessCompleted)
     echo "Errors count:     ", tracker.errors.len
     echo "Screenshots dir:  ", outDir
-  doAssert rResearch.toolsRun >= 0
   echo "E2E_LIVE_WORKFLOW_RUN_COMPLETE"
 
 when isMainModule:
