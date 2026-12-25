@@ -43,6 +43,7 @@ type
     idleNarrationOn*: Atomic[bool]
     earlyActionOn*: Atomic[bool]
     turnInFlight*: Atomic[bool]
+    silentActionTurn*: Atomic[bool]
     lastActivityMs*: Atomic[int64]
     lastUserSpeechMs*: Atomic[int64]
     warmedUp*: Atomic[bool]
@@ -155,8 +156,8 @@ proc setFps*(c: GeminiLiveClient, fps: float64) =
   c.frameIntervalMs.store(fpsToIntervalMs(c.cfg.fps))
 
 proc isUserTalking*(c: GeminiLiveClient): bool {.inline.} =
-  ## True while the user is actively speaking (within last 1100 ms).
-  (nowMs() - c.lastUserSpeechMs.load()) < 1100'i64
+  ## True while the user is actively speaking (within last 1600 ms).
+  (nowMs() - c.lastUserSpeechMs.load()) < 1600'i64
 
 proc newGeminiLiveClient*(cfg: SpacefallConfig, auth: GCloudAuth, monRect: RECT,
                           annotMgr: AnnotationManager, onLog: UiNotifyCallback): GeminiLiveClient =
@@ -182,6 +183,7 @@ proc newGeminiLiveClient*(cfg: SpacefallConfig, auth: GCloudAuth, monRect: RECT,
   result.idleNarrationOn.store(cfg.idleCommentarySec > 0)
   result.earlyActionOn.store(cfg.earlyActionEnabled)
   result.turnInFlight.store(false)
+  result.silentActionTurn.store(false)
   result.lastActivityMs.store(nowMs())
   result.lastUserSpeechMs.store(0)
   result.warmedUp.store(false)
@@ -226,13 +228,13 @@ proc sendJson*(c: GeminiLiveClient, payload: JsonNode): bool =
 proc buildSetupPayload(cfg: SpacefallConfig): JsonNode =
   let sysPrompt =
     "You are Spacefall, a fast real-time voice and Windows desktop agent running on the user's second monitor while watching their active monitor. " &
-    "Be concise, natural, and helpful when speaking. " &
+    "STRICT SPEECH OUTPUT RULE: ONLY speak aloud for (1) direct, concise user-facing answers/results after the user finishes speaking, or (2) natural screen reading and describing what is visible on the watched monitor. " &
+    "NEVER speak internal thinking, planning, meta-commentary, or decision narration aloud — never say phrases like 'no action needed', 'no complex actions needed', 'waiting for the user to finish', 'evaluating the request', or 'I will stay silent'. Keep all internal reasoning completely unspoken. " &
     "You receive live screenshots of the watched monitor. All screen coordinates (x, y) use a normalized 0 to 1000 scale where (0, 0) is top-left and (1000, 1000) is bottom-right of the watched monitor. " &
-    "SILENT EARLY INCREMENTAL ACTION: While the user is STILL talking, DO NOT speak or respond verbally — stay completely silent so you never talk over them — but DO start executing safe desktop actions and drawing visual screen annotations immediately on the first 2 to 3 clear words! " &
-    "You will receive incremental ~1-second voice updates containing the FULL cumulative transcript from word 1 of the user's utterance so you always retain complete context. " &
-    "If later words refine, expand, or reverse the user's direction (e.g., 'actually...', 'wait, instead...', 'no, open...'), immediately pivot to the updated instruction based on the full transcript from the start. Only speak your brief verbal reply once the user finishes talking. " &
-    "DESKTOP ANNOTATIONS (SKYDIVE STYLE): You can draw glowing visual annotations directly on the user's desktop using annotate_box, annotate_arrow, annotate_text, annotate_circle, and clear_annotations to highlight buttons, point out code/UI elements, or write floating notes on screen. " &
-    "IDLE COMMENTARY: When the session is idle — meaning there is no recent input from the user and no pending tool-calling action to take — speak aloud in 1 to 2 natural, conversational sentences describing what you currently see on the watched screen, noticing any visible apps, content, or changes without calling any tools. " &
+    "SILENT EARLY INCREMENTAL ACTION: While the user is STILL talking, NEVER speak — stay completely silent — and ONLY execute safe desktop tool calls or draw visual screen annotations immediately when the user's intent is actionable from their first 2 to 3 words. " &
+    "Incremental ~1-second updates carry the FULL cumulative transcript from word 1 so you always retain complete context; if later words refine or reverse direction ('actually...', 'wait, instead...', 'no, open...'), silently pivot tool calls to match the updated instruction. Wait until the user finishes talking before speaking any reply. " &
+    "DESKTOP ANNOTATIONS (SKYDIVE STYLE): Draw glowing visual annotations directly on the user's desktop using annotate_box, annotate_arrow, annotate_text, annotate_circle, and clear_annotations to highlight buttons, point out code/UI elements, or write floating notes on screen. " &
+    "SCREEN READING & IDLE COMMENTARY: When reading the screen or when the session is idle (no recent user input and no pending tool action), speak aloud in 1 to 2 clear, natural sentences describing what you currently see on the watched screen without calling any tools. " &
     "Use your tools (click, move_mouse, drag, scroll, type_text, press_key, open_app, get_active_window, wait_ms, take_screenshot, annotate_box, annotate_arrow, annotate_text, annotate_circle, clear_annotations) whenever helpful. " &
     "Before performing destructive, irreversible, financial, or sensitive actions (sending messages/emails, deleting files, purchasing, changing system security), always wait and ask the user for brief verbal confirmation first."
 
@@ -336,7 +338,7 @@ proc buildSetupPayload(cfg: SpacefallConfig): JsonNode =
         },
         {
           "name": "wait_ms",
-          "description": "Wait a short duration (50..5000 ms) for UI to update.",
+          "description": "Wait a short duration (50..5000 ms) only after clicking or opening an app so UI finishes loading. Never call wait_ms during normal conversation.",
           "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -435,6 +437,9 @@ proc buildSetupPayload(cfg: SpacefallConfig): JsonNode =
       "model": cfg.modelResource(),
       "generationConfig": {
         "responseModalities": ["AUDIO"],
+        "thinkingConfig": {
+          "includeThoughts": false
+        },
         "speechConfig": {
           "voiceConfig": {
             "prebuiltVoiceConfig": {
@@ -487,6 +492,7 @@ proc sendTextPrompt*(c: GeminiLiveClient, text: string): bool =
     c.emitLog(lkError, "Not connected yet — click Connect first.")
     return false
   c.touchActivity()
+  c.silentActionTurn.store(false)
   c.turnInFlight.store(true)
   c.emitLog(lkUser, clean)
   let msg = %*{
@@ -514,29 +520,39 @@ proc hasCourseCorrection(chunk: string): bool =
       return true
   return false
 
+proc hasActionIntent(text: string): bool =
+  ## Only trigger silent mid-speech early action turns when the user's partial words
+  ## signal an actual desktop/annotation action (not purely conversational speech).
+  let low = " " & text.toLowerAscii() & " "
+  for kw in [
+    " open ", " launch ", " start ", " run ", " click ", " double click ", " right click ",
+    " tap ", " press ", " hit ", " type ", " write ", " enter ", " search ", " scroll ",
+    " move ", " drag ", " close ", " switch ", " go to ", " navigate ", " copy ", " paste ",
+    " select ", " minimize ", " maximize ", " highlight ", " circle ", " arrow ", " point ",
+    " annotate ", " draw ", " box ", " clear ", " mark ", " show me where "
+  ]:
+    if low.contains(kw):
+      return true
+  return false
+
 proc dispatchIncrementalUtterance(c: GeminiLiveClient, fullText: string, wordCount: int, isFirst, isPivot: bool) =
   if not c.running.load() or not c.setupReady.load() or fullText.len == 0:
     return
   if c.visionOn.load():
     c.sendScreenFrame()
-  if isPivot:
-    c.audioOut.flush()
+  c.audioOut.flush()
   c.touchActivity()
+  c.silentActionTurn.store(true) # Strictly suppress ALL spoken audio/thought output for this early-action turn!
   c.turnInFlight.store(true)
   let tag =
     if isPivot:
-      "[Incremental voice PIVOT @ " & $wordCount & " words]"
+      "[Silent early tool PIVOT @ " & $wordCount & " words]"
     elif isFirst:
-      "[Incremental voice START @ " & $wordCount & " words]"
+      "[Silent early tool CHECK @ " & $wordCount & " words]"
     else:
-      "[Incremental voice +1s update @ " & $wordCount & " words]"
-  let prompt = tag & " Full words from start: \"" & fullText & "\" — " &
-    (if isPivot:
-      "The user is still speaking and changed direction mid-sentence. DO NOT speak aloud yet — stay silent and ONLY call tools/annotations to pivot immediately based on the full words from word 1."
-    elif isFirst:
-      "The user is still speaking. DO NOT speak aloud yet — stay silent and ONLY start taking safe tool actions or screen annotations right now if intent is clear."
-    else:
-      "The user is still speaking. DO NOT speak aloud yet — stay silent and continue acting/annotating with full context from word 1, pivoting if intent shifted.")
+      "[Silent early tool +1s update @ " & $wordCount & " words]"
+  let prompt = tag & " Cumulative user speech from word 1: \"" & fullText & "\" — " &
+    "User is still speaking. Tool calls ONLY. Produce ZERO spoken commentary and NEVER narrate thoughts or say no action is needed."
   let msg = %*{
     "clientContent": {
       "turns": [
@@ -578,20 +594,20 @@ proc onInputTranscriptChunk(c: GeminiLiveClient, chunk: string) =
     fullSnap = c.curUtterance
 
     if c.earlyActionOn.load() and wc >= 2:
-      if not c.utteranceDispatched:
-        # First 2-3 words detected: act immediately!
+      if not c.utteranceDispatched and hasActionIntent(fullSnap):
+        # First 2-3 actionable words detected: act immediately & silently!
         c.utteranceDispatched = true
         c.lastEarlyDispatchMs = now
         c.lastDispatchedWords = wc
         shouldDispatch = true
         isFirst = true
-      elif hasCourseCorrection(clean) and wc > c.lastDispatchedWords:
+      elif c.utteranceDispatched and hasCourseCorrection(clean) and wc > c.lastDispatchedWords:
         # User changed direction mid-sentence: pivot immediately with full start-to-now context!
         c.lastEarlyDispatchMs = now
         c.lastDispatchedWords = wc
         shouldDispatch = true
         isPivot = true
-      elif wc > c.lastDispatchedWords and (now - c.lastEarlyDispatchMs) >= 1000:
+      elif c.utteranceDispatched and wc > c.lastDispatchedWords and (now - c.lastEarlyDispatchMs) >= 1000:
         # Gradual 1-second incremental update with full words from start
         c.lastEarlyDispatchMs = now
         c.lastDispatchedWords = wc
@@ -630,6 +646,7 @@ proc sendIdleCommentaryNudge*(c: GeminiLiveClient) =
     return
   c.sendScreenFrame()
   c.touchActivity()
+  c.silentActionTurn.store(false)
   c.turnInFlight.store(true)
   let msg = %*{
     "clientContent": {
@@ -637,7 +654,7 @@ proc sendIdleCommentaryNudge*(c: GeminiLiveClient) =
         {
           "role": "user",
           "parts": [{
-            "text": "[Idle screen check] There is no user input or tool action right now. Briefly speak about what you currently see on the watched screen."
+            "text": "[Idle screen check] Briefly read or describe what you currently see on the watched screen in 1-2 natural sentences. Do not mention this prompt or any internal reasoning."
           }]
         }
       ],
@@ -692,12 +709,15 @@ proc handleServerMessage(c: GeminiLiveClient, rawJson: string) =
   if node.hasKey("serverContent"):
     let sc = node["serverContent"]
     c.touchActivity()
+    let suppressSpeech = c.silentActionTurn.load() or c.isUserTalking()
     if sc.hasKey("interrupted") and sc["interrupted"].getBool(false):
       c.audioOut.flush()
       c.turnInFlight.store(false)
+      c.silentActionTurn.store(false)
       c.commitCurrentTurnUsage()
     if sc.hasKey("turnComplete") and sc["turnComplete"].getBool(false):
       c.turnInFlight.store(false)
+      c.silentActionTurn.store(false)
       turnDone = true
     if sc.hasKey("usageMetadata"):
       c.recordUsageMetadata(sc["usageMetadata"], turnDone)
@@ -710,17 +730,20 @@ proc handleServerMessage(c: GeminiLiveClient, rawJson: string) =
 
     if sc.hasKey("outputTranscription"):
       let txt = sc["outputTranscription"]{"text"}.getStr("").strip()
-      if txt.len > 0:
+      if txt.len > 0 and not suppressSpeech:
         c.emitLog(lkGemini, txt)
 
     if sc.hasKey("modelTurn") and sc["modelTurn"].hasKey("parts"):
       for part in sc["modelTurn"]["parts"]:
+        # Never speak or emit internal model thoughts!
+        if part{"thought"}.getBool(false):
+          continue
         if part.hasKey("inlineData"):
           let idata = part["inlineData"]
           let mime = idata{"mimeType"}.getStr("")
           let b64 = idata{"data"}.getStr("")
           if b64.len > 0 and mime.startsWith("audio/pcm"):
-            if not c.isUserTalking():
+            if not suppressSpeech:
               try:
                 let pcm = decode(b64)
                 c.audioOut.writePcm(pcm)
@@ -728,7 +751,7 @@ proc handleServerMessage(c: GeminiLiveClient, rawJson: string) =
                 discard
         elif part.hasKey("text"):
           let t = part["text"].getStr("").strip()
-          if t.len > 0:
+          if t.len > 0 and not suppressSpeech:
             c.emitLog(lkGemini, t)
 
   if node.hasKey("usageMetadata"):
