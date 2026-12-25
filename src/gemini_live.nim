@@ -33,6 +33,11 @@ type
     usd*: float64
     inr*: float64
 
+  QueuedAction* = object
+    fnName*: string
+    fnArgs*: JsonNode
+    summary*: string
+
   GeminiLiveClient* = ref object
     cfg*: SpacefallConfig
     auth*: GCloudAuth
@@ -78,6 +83,8 @@ type
     goalStartedMs: int64
     completedSteps: seq[string]
     recentActions: seq[tuple[fnName: string, x, y: float, tag: string, tsMs: int64, winTitle: string]]
+    actionQueue: seq[QueuedAction]
+    lastActionPerformed: string
     lastActionCycleMs: int64
     lastReevalMs: int64
     reevalCount: int
@@ -264,7 +271,9 @@ proc buildSetupPayload(cfg: SpacefallConfig): JsonNode =
     "NEVER speak internal thinking, planning, meta-commentary, or decision narration aloud — never say phrases like 'no action needed', 'no complex actions needed', 'waiting for the user to finish', 'evaluating the request', or 'I will stay silent'. Keep all internal reasoning completely unspoken. " &
     "You receive live screenshots of the watched monitor. All screen coordinates (x, y) use a normalized 0 to 1000 scale where (0, 0) is top-left and (1000, 1000) is bottom-right of the watched monitor. " &
     "PRECISION CLICKING: Aim directly at the visual center of the target element (for Chrome/browser tabs at the top of a maximized window, click the vertical center of the tab title around y=18..24, avoiding the top edge y<8 and the close 'x' button unless closing a tab). " &
-    "STATE-AWARE STEP PROGRESSION (NO REPEATED CLICKS): Always inspect the latest screenshot and current active window before acting. NEVER repeat clicks or steps that have already been completed toward the user's goal! Once a step has succeeded and the UI has moved past that stage, immediately advance to ONLY the next needed step (spanning at most 900ms per 1-second action cycle), or stop calling tools completely once the goal is achieved. If an action waits/times out after 2 seconds, re-evaluate from the current screen state and reset remaining steps from where the UI is now. " &
+    "STATE-AWARE STEP PROGRESSION & FORMAL ROI VERIFICATION: After EVERY click, keystroke, or text input, you receive a formal verification screenshot (focused ROI screenshot around the action if locally verified, or the full current watched screen if unverifiable) along with `last_action_performed`, `next_action_in_queue`, `roi_changed`, `screen_changed`, `verified_window_before/after`, and `on_target_monitor`. " &
+    "When multiple steps are queued, only ONE step executes before verification: inspect the verification screenshot, then either call `proceed_next_queued_action` if the last action succeeded as intended, OR call `clear_action_queue` and issue fresh steps from the current screen state! " &
+    "If `focus_changed_by_user` is true or the active window switched unexpectedly (e.g., terminal/closed tab/other monitor), the queue is auto-cleared — adapt immediately from the new screen state and NEVER type into the wrong window. " &
     "SILENT EARLY INCREMENTAL ACTION: While the user is STILL talking, NEVER speak — stay completely silent — and ONLY execute a safe desktop tool call or visual screen annotation if the user's partial words already express a high-value, concrete action (e.g., opening an app, clicking a specific UI element, highlighting a target). If no meaningful action is requested (e.g., greetings, questions like 'what do I call you, can I call you Space?'), do NOT call any tools and simply wait to answer naturally once the user finishes talking or pauses at a comma/longer pause. " &
     "Incremental ~1-second updates carry the FULL cumulative transcript from word 1 so you always retain complete context; if later words refine or reverse direction ('actually...', 'wait, instead...', 'no, open...'), silently pivot tool calls to match the updated instruction. " &
     "DESKTOP ANNOTATIONS (SKYDIVE STYLE): Draw glowing visual annotations directly on the user's desktop using annotate_box, annotate_arrow, annotate_text, annotate_circle, and clear_annotations to highlight buttons, point out code/UI elements, or write floating notes on screen. " &
@@ -461,6 +470,22 @@ proc buildSetupPayload(cfg: SpacefallConfig): JsonNode =
             "type": "OBJECT",
             "properties": {}
           }
+        },
+        {
+          "name": "proceed_next_queued_action",
+          "description": "Execute the next single action waiting in the Spacefall action queue after formally verifying the previous action's ROI/screen screenshot.",
+          "parameters": {
+            "type": "OBJECT",
+            "properties": {}
+          }
+        },
+        {
+          "name": "clear_action_queue",
+          "description": "Clear all remaining queued actions so you can re-plan new steps based on the current screen state.",
+          "parameters": {
+            "type": "OBJECT",
+            "properties": {}
+          }
         }
       ]
     }
@@ -493,16 +518,16 @@ proc buildSetupPayload(cfg: SpacefallConfig): JsonNode =
     }
   }
 
-proc sendScreenFrame*(c: GeminiLiveClient) =
+proc sendRectFrame*(c: GeminiLiveClient, roi: RECT, maxW = 0, labelPrefix = "DEBUG ROI") =
   if not c.running.load() or not c.setupReady.load():
     return
-  let roi = c.autoState.getTargetMonitor()
+  let useMaxW = if maxW > 0: maxW else: c.cfg.maxWidth
   if c.debugMode.load() and c.annotMgr != nil:
-    let dstW = if roi.width > c.cfg.maxWidth and c.cfg.maxWidth > 0: int32(c.cfg.maxWidth) else: roi.width
+    let dstW = if roi.width > useMaxW and useMaxW > 0: int32(useMaxW) else: roi.width
     let dstH = if roi.width > 0: max(1'i32, int32((int64(roi.height) * int64(dstW)) div int64(roi.width))) else: roi.height
-    let roiLabel = "DEBUG ROI: " & $roi.width & "x" & $roi.height & " -> " & $dstW & "x" & $dstH & " JPEG"
+    let roiLabel = labelPrefix & ": " & $roi.width & "x" & $roi.height & " -> " & $dstW & "x" & $dstH & " JPEG"
     c.annotMgr.showCaptureRoi(roi, roiLabel, max(1500, int(c.frameIntervalMs.load()) + 600))
-  let jpg = captureRectToJpeg(roi, c.cfg.maxWidth, c.cfg.jpegQuality)
+  let jpg = captureRectToJpeg(roi, useMaxW, c.cfg.jpegQuality)
   if jpg.len == 0:
     return
   var rawStr = newString(jpg.len)
@@ -519,6 +544,9 @@ proc sendScreenFrame*(c: GeminiLiveClient) =
     }
   }
   discard c.sendJson(msg)
+
+proc sendScreenFrame*(c: GeminiLiveClient) =
+  c.sendRectFrame(c.autoState.getTargetMonitor(), c.cfg.maxWidth, "DEBUG ROI")
 
 proc queuePrompt*(c: GeminiLiveClient, text: string) =
   withLock(c.statusTextLock):
@@ -580,7 +608,61 @@ proc clearCurrentGoal*(c: GeminiLiveClient) =
     c.goalActive = false
     c.completedSteps.setLen(0)
     c.recentActions.setLen(0)
+    c.actionQueue.setLen(0)
+    c.lastActionPerformed = ""
     c.reevalCount = 0
+
+proc describeQueuedAction*(fnName: string, fnArgs: JsonNode): string =
+  case fnName
+  of "click":
+    "click(" & $int(fnArgs{"x"}.getFloat(500.0)) & "," & $int(fnArgs{"y"}.getFloat(500.0)) & "," & fnArgs{"button"}.getStr("left") & ")"
+  of "type_text":
+    let t = fnArgs{"text"}.getStr("")
+    let prev = if t.len > 24: t[0 ..< 24] & "..." else: t
+    "type_text(\"" & prev & "\")"
+  of "press_key":
+    "press_key(" & fnArgs{"keys"}.getStr("") & ")"
+  of "drag":
+    "drag(" & $int(fnArgs{"from_x"}.getFloat(0.0)) & "," & $int(fnArgs{"from_y"}.getFloat(0.0)) & "->" &
+      $int(fnArgs{"to_x"}.getFloat(0.0)) & "," & $int(fnArgs{"to_y"}.getFloat(0.0)) & ")"
+  of "scroll":
+    "scroll(" & $fnArgs{"delta_y"}.getInt(-3) & ")"
+  of "open_app":
+    "open_app(" & fnArgs{"target"}.getStr("") & ")"
+  else:
+    fnName
+
+proc enqueueAction*(c: GeminiLiveClient, fnName: string, fnArgs: JsonNode) =
+  withLock(c.goalLock):
+    c.actionQueue.add(QueuedAction(
+      fnName: fnName,
+      fnArgs: fnArgs,
+      summary: describeQueuedAction(fnName, fnArgs)
+    ))
+
+proc peekNextQueuedAction*(c: GeminiLiveClient): string =
+  withLock(c.goalLock):
+    if c.actionQueue.len > 0:
+      return c.actionQueue[0].summary
+  return ""
+
+proc queuedActionCount*(c: GeminiLiveClient): int =
+  withLock(c.goalLock):
+    result = c.actionQueue.len
+
+proc popNextQueuedAction*(c: GeminiLiveClient): tuple[hasItem: bool, item: QueuedAction] =
+  withLock(c.goalLock):
+    if c.actionQueue.len > 0:
+      result.hasItem = true
+      result.item = c.actionQueue[0]
+      c.actionQueue.delete(0)
+    else:
+      result.hasItem = false
+
+proc clearActionQueue*(c: GeminiLiveClient): int =
+  withLock(c.goalLock):
+    result = c.actionQueue.len
+    c.actionQueue.setLen(0)
 
 proc checkAndRecordAction*(c: GeminiLiveClient, fnName: string, fnArgs: JsonNode, curWinTitle: string): tuple[isDuplicate: bool, priorSteps: seq[string]] =
   ## Checks whether this action was already executed for the current goal (using continuous
@@ -1141,31 +1223,178 @@ proc handleServerMessage(c: GeminiLiveClient, rawJson: string) =
 
     let batchStartMs = nowMs()
     var responses = newJArray()
-    var wantFrame = false
-    var executedInBatch = 0
+    var wantFullFrame = false
+    var verifyRoiSet = false
+    var verifyRoiRect: RECT
+    var verifyRoiLabel = "VERIFY ROI"
+    var executedMutatingInTurn = 0
+    var batchAbortedByFocus = false
+    var batchAbortReason = ""
+    let monRect = c.autoState.getTargetMonitor()
+
+    proc executeVerifiedMutatingStep(fnName: string, fnArgs: JsonNode): tuple[summary: string, respObj: JsonNode, abortedFocus: bool, abortReason: string, usedRoi: bool, roiRc: RECT] =
+      let fgBefore = c.autoState.isForegroundOnTargetMonitor()
+      let curWinBefore = fgBefore.title
+      let (isDup, priorSteps) = c.checkAndRecordAction(fnName, fnArgs, curWinBefore)
+      if isDup:
+        return (
+          fnName & " (skipped duplicate)",
+          %*{
+            "ok": true,
+            "skipped_duplicate": true,
+            "verified_window_after": curWinBefore,
+            "on_target_monitor": fgBefore.ok,
+            "completed_steps": priorSteps,
+            "note": "Already executed toward current goal; do NOT repeat from start. Check verification screenshot and advance or call clear_action_queue."
+          },
+          false, "", false, monRect
+        )
+
+      # Compute formal local ROI around click/drag/scroll point, or active window ROI for type_text/press_key
+      var roiRect = monRect
+      var hasLocalRoi = false
+      if fnName == "click":
+        let (px, py) = normToPixel(monRect, fnArgs{"x"}.getFloat(500.0), fnArgs{"y"}.getFloat(500.0))
+        roiRect = computeActionRoi(monRect, px, py, 240, 160)
+        hasLocalRoi = true
+      elif fnName == "drag":
+        let (px, py) = normToPixel(monRect, fnArgs{"to_x"}.getFloat(500.0), fnArgs{"to_y"}.getFloat(500.0))
+        roiRect = computeActionRoi(monRect, px, py, 260, 180)
+        hasLocalRoi = true
+      elif fnName in ["type_text", "press_key"] and fgBefore.ok and fgBefore.fgHwnd != nil:
+        var wrc: RECT
+        if GetWindowRect(fgBefore.fgHwnd, addr wrc) != 0:
+          roiRect = clampRectToMonitor(wrc, monRect)
+          hasLocalRoi = (roiRect.width < monRect.width or roiRect.height < monRect.height)
+
+      let roiHashBefore = captureRectQuickHash(roiRect)
+      let fullHashBefore = if hasLocalRoi: captureRectQuickHash(monRect) else: roiHashBefore
+
+      if fnName == "click" and dbgOn and c.annotMgr != nil:
+        c.annotMgr.addCircle(fnArgs{"x"}.getFloat(500.0), fnArgs{"y"}.getFloat(500.0), 22.0, "", "teal", 1200)
+
+      var summary: string
+      var respObj: JsonNode
+      var needFrame: bool
+      (summary, respObj, needFrame) = executeToolCall(c.autoState, fnName, fnArgs)
+      discard needFrame
+
+      # Formal post-action ROI & full-screen visual verification!
+      Sleep(95)
+      let roiHashAfter = captureRectQuickHash(roiRect)
+      let fullHashAfter = if hasLocalRoi: captureRectQuickHash(monRect) else: roiHashAfter
+      let fgAfter = c.autoState.isForegroundOnTargetMonitor()
+      let roiChanged = (roiHashBefore != 0'u64 and roiHashAfter != 0'u64 and roiHashBefore != roiHashAfter)
+      let fullChanged = (fullHashBefore != 0'u64 and fullHashAfter != 0'u64 and fullHashBefore != fullHashAfter)
+      let winChanged = (fgAfter.fgHwnd != fgBefore.fgHwnd or fgAfter.title != curWinBefore)
+
+      # Use focused ROI screenshot if locally verifiable (roiChanged and window didn't jump away);
+      # if unverifiable locally or window/focus changed, fall back to full current watched screen!
+      let roiVerifiable = hasLocalRoi and roiChanged and (not winChanged) and fgAfter.ok
+
+      respObj["verification_mode"] = %(if roiVerifiable: "roi_screenshot" else: "full_screen_fallback")
+      respObj["roi_rect"] = %*{"left": roiRect.left, "top": roiRect.top, "width": roiRect.width, "height": roiRect.height}
+      respObj["roi_changed"] = %roiChanged
+      respObj["screen_changed"] = %(roiChanged or fullChanged)
+      respObj["window_changed"] = %winChanged
+      respObj["verified_window_before"] = %curWinBefore
+      respObj["verified_window_after"] = %fgAfter.title
+      respObj["on_target_monitor"] = %fgAfter.ok
+      respObj["last_action_performed"] = %summary
+
+      withLock(c.goalLock):
+        c.lastActionPerformed = summary
+      c.recordCompletedStep(summary, fgAfter.title)
+
+      var aborted = false
+      var reason = ""
+      if respObj{"focus_changed_by_user"}.getBool(false) or not fgAfter.ok:
+        let cleared = c.clearActionQueue()
+        aborted = true
+        reason = "Focus changed to '" & fgAfter.title & "' (on_target_monitor=" & $fgAfter.ok & "); auto-cleared " & $cleared & " queued step(s). Inspect full screen and adapt."
+        respObj["queue_auto_cleared"] = %cleared
+      elif fnName == "press_key" and winChanged:
+        let cleared = c.clearActionQueue()
+        aborted = true
+        reason = "Window changed to '" & fgAfter.title & "' after " & summary & "; auto-cleared " & $cleared & " queued step(s). Inspect full screen before next step."
+        respObj["queue_auto_cleared"] = %cleared
+
+      return (summary, respObj, aborted, reason, roiVerifiable, roiRect)
+
     for fc in node["toolCall"]["functionCalls"]:
       let callId = fc{"id"}.getStr("")
       let fnName = fc{"name"}.getStr("")
       let fnArgs = if fc.hasKey("args") and fc["args"].kind == JObject: fc["args"] else: newJObject()
       var summary = ""
       var respObj: JsonNode
-      var needFrame = false
 
       let isMutating = fnName in ["click", "drag", "type_text", "press_key", "scroll", "open_app"]
-      let curWinBefore = getActiveWindowInfo(c.autoState.getTargetMonitor()){"title"}.getStr("")
+      let fgNow = c.autoState.isForegroundOnTargetMonitor()
 
-      # Enforce 900ms batch budget: multi-click/keystroke sequence spans up to 900ms before pausing for next 1s state check
-      if isMutating and executedInBatch > 0 and (nowMs() - batchStartMs) >= ActionBatchBudgetMs:
-        summary = fnName & " (deferred: 900ms batch budget)"
+      # Queue-driven formal verification:
+      # Only ONE mutating click/keystroke/type step executes before formal ROI/screen verification!
+      # Any additional mutating actions in the same toolCall batch are ENQUEUED cleanly so the AI
+      # sees the verification screenshot + last_action_performed + next_action_in_queue and can
+      # call proceed_next_queued_action OR clear_action_queue to replan from current screen state!
+      if batchAbortedByFocus and isMutating:
+        summary = fnName & " (aborted: focus changed)"
         respObj = %*{
           "ok": false,
-          "deferred": true,
-          "current_window": curWinBefore,
-          "reason": "900ms action cycle budget reached; inspect fresh screenshot on next 1s cycle before continuing."
+          "aborted_focus_changed": true,
+          "verified_window_after": fgNow.title,
+          "on_target_monitor": fgNow.ok,
+          "reason": batchAbortReason
         }
-        wantFrame = true
+        wantFullFrame = true
+      elif isMutating and executedMutatingInTurn >= 1:
+        c.enqueueAction(fnName, fnArgs)
+        let qDesc = describeQueuedAction(fnName, fnArgs)
+        summary = "queued:" & qDesc
+        respObj = %*{
+          "ok": true,
+          "queued_for_verification": true,
+          "queued_action": qDesc,
+          "last_action_performed": (block:
+            var la: string
+            withLock(c.goalLock): la = c.lastActionPerformed
+            la),
+          "next_action_in_queue": c.peekNextQueuedAction(),
+          "remaining_queue_count": c.queuedActionCount(),
+          "instruction": "Inspect the formal verification screenshot first. Call proceed_next_queued_action to run the next queued step, or clear_action_queue to replan from the current screen state."
+        }
       else:
         case fnName
+        of "clear_action_queue":
+          let cleared = c.clearActionQueue()
+          summary = "clear_action_queue(" & $cleared & ")"
+          respObj = %*{
+            "ok": true,
+            "cleared_count": cleared,
+            "verified_window_after": fgNow.title,
+            "on_target_monitor": fgNow.ok,
+            "note": "Action queue cleared. Plan new steps based on the current screen state."
+          }
+          wantFullFrame = true
+        of "proceed_next_queued_action":
+          let popped = c.popNextQueuedAction()
+          if not popped.hasItem:
+            summary = "proceed_next_queued_action (empty)"
+            respObj = %*{"ok": true, "queue_empty": true, "verified_window_after": fgNow.title}
+          else:
+            let stepRes = executeVerifiedMutatingStep(popped.item.fnName, popped.item.fnArgs)
+            summary = "dequeued:" & stepRes.summary
+            respObj = stepRes.respObj
+            inc executedMutatingInTurn
+            if stepRes.abortedFocus:
+              batchAbortedByFocus = true
+              batchAbortReason = stepRes.abortReason
+              wantFullFrame = true
+            elif stepRes.usedRoi:
+              verifyRoiSet = true
+              verifyRoiRect = stepRes.roiRc
+              verifyRoiLabel = "VERIFY ROI (" & popped.item.fnName & ")"
+            else:
+              wantFullFrame = true
         of "annotate_box":
           let x = fnArgs{"x"}.getFloat(200.0)
           let y = fnArgs{"y"}.getFloat(200.0)
@@ -1217,46 +1446,55 @@ proc handleServerMessage(c: GeminiLiveClient, rawJson: string) =
           summary = "clear_annotations()"
           respObj = %*{"ok": true}
         of "wait_ms":
-          # Enforce 2s wait timeout; if wait hits 2s timeout, signal state re-evaluation
           let reqMs = fnArgs{"ms"}.getInt(500)
           let clampedMs = clamp(reqMs, 50, int(ActionWaitTimeoutMs))
           let clampedArgs = %*{"ms": clampedMs}
-          (summary, respObj, needFrame) = executeToolCall(c.autoState, "wait_ms", clampedArgs)
-          let curWinAfter = getActiveWindowInfo(c.autoState.getTargetMonitor()){"title"}.getStr("")
-          respObj["current_window"] = %curWinAfter
+          var nf: bool
+          (summary, respObj, nf) = executeToolCall(c.autoState, "wait_ms", clampedArgs)
+          discard nf
+          let fgAfter = c.autoState.isForegroundOnTargetMonitor()
+          respObj["verified_window_after"] = %fgAfter.title
+          respObj["on_target_monitor"] = %fgAfter.ok
+          wantFullFrame = true
           if reqMs >= int(ActionWaitTimeoutMs):
             respObj["timed_out_2s"] = %true
             respObj["note"] = %"2s wait timeout reached; re-evaluate current screen state and reset remaining steps from here."
             withLock(c.goalLock):
               c.recentActions.setLen(0)
         else:
-          # Prevent repeating clicks/launches from start once already executed or moved past stage
-          let (isDup, priorSteps) = c.checkAndRecordAction(fnName, fnArgs, curWinBefore)
-          if isDup:
-            summary = fnName & " (skipped duplicate)"
-            respObj = %*{
-              "ok": true,
-              "skipped_duplicate": true,
-              "current_window": curWinBefore,
-              "completed_steps": priorSteps,
-              "note": "Already executed toward current goal; do NOT repeat from start. Check fresh screenshot and advance to next step or stop if goal is achieved."
-            }
-            needFrame = true
+          if isMutating:
+            let stepRes = executeVerifiedMutatingStep(fnName, fnArgs)
+            summary = stepRes.summary
+            respObj = stepRes.respObj
+            inc executedMutatingInTurn
+            if stepRes.abortedFocus:
+              batchAbortedByFocus = true
+              batchAbortReason = stepRes.abortReason
+              wantFullFrame = true
+            elif stepRes.usedRoi:
+              verifyRoiSet = true
+              verifyRoiRect = stepRes.roiRc
+              verifyRoiLabel = "VERIFY ROI (" & fnName & ")"
+            else:
+              wantFullFrame = true
           else:
-            if fnName == "click" and dbgOn and c.annotMgr != nil:
-              c.annotMgr.addCircle(fnArgs{"x"}.getFloat(500.0), fnArgs{"y"}.getFloat(500.0), 22.0, "", "teal", 1200)
-            (summary, respObj, needFrame) = executeToolCall(c.autoState, fnName, fnArgs)
-            inc executedInBatch
-            let curWinAfter = getActiveWindowInfo(c.autoState.getTargetMonitor()){"title"}.getStr("")
-            respObj["current_window"] = %curWinAfter
-            if isMutating:
-              c.recordCompletedStep(summary, curWinAfter)
+            var nf: bool
+            (summary, respObj, nf) = executeToolCall(c.autoState, fnName, fnArgs)
+            if nf: wantFullFrame = true
 
-      # Only emit tool progress (take_screenshot, click, etc.) when Debug Mode is enabled!
+      # Attach live queue snapshot (last_action_performed & next_action_in_queue) to every tool response
+      var lastAct = ""
+      withLock(c.goalLock):
+        lastAct = c.lastActionPerformed
+      let nextQueued = c.peekNextQueuedAction()
+      if lastAct.len > 0 and not respObj.hasKey("last_action_performed"):
+        respObj["last_action_performed"] = %lastAct
+      if nextQueued.len > 0:
+        respObj["next_action_in_queue"] = %nextQueued
+        respObj["remaining_queue_count"] = %c.queuedActionCount()
+
       if dbgOn:
         c.emitLog(lkTool, summary)
-      if needFrame:
-        wantFrame = true
       var fr = %*{
         "name": fnName,
         "response": respObj
@@ -1265,13 +1503,21 @@ proc handleServerMessage(c: GeminiLiveClient, rawJson: string) =
         fr["id"] = %callId
       responses.add(fr)
 
+    discard batchStartMs
+    # Stream formal verification screenshot BEFORE returning toolResponse:
+    # focused ROI screenshot when locally verifiable, or full current watched screen when unverifiable!
+    if c.visionOn.load():
+      if wantFullFrame:
+        c.sendScreenFrame()
+        Sleep(40)
+      elif verifyRoiSet:
+        c.sendRectFrame(verifyRoiRect, maxW = 640, labelPrefix = verifyRoiLabel)
+        Sleep(40)
     discard c.sendJson(%*{
       "toolResponse": {
         "functionResponses": responses
       }
     })
-    if wantFrame and c.visionOn.load():
-      c.sendScreenFrame()
     if c.running.load():
       c.setState(lsLive, "Live • " & c.cfg.model)
 
@@ -1393,6 +1639,27 @@ proc disconnect*(c: GeminiLiveClient) =
     c.threadsStarted = false
 
   c.setState(lsDisconnected, "Disconnected")
+
+proc resetForConfigChange*(c: GeminiLiveClient, newCfg: SpacefallConfig, newAuth: GCloudAuth) =
+  ## Cleanly resets Vertex AI / Gemini Live state when region, project, billing, or backend changes:
+  ## disconnects if live, closes stale WinHTTP warm session bound to the old region, clears errors,
+  ## and prepares for a fresh warm-up/reconnect on the new endpoint.
+  if c.running.load():
+    c.disconnect()
+  c.cfg = newCfg
+  c.setFps(newCfg.fps)
+  withLock(c.authLock):
+    if c.hWarmSession != nil:
+      discard WinHttpCloseHandle(c.hWarmSession)
+      c.hWarmSession = nil
+    c.auth = newAuth
+    c.auth.cachedToken = ""
+    c.auth.tokenFetchedAt = 0.0
+  c.warmedUp.store(false)
+  c.turnInFlight.store(false)
+  c.silentActionTurn.store(false)
+  c.clearCurrentGoal()
+  c.setState(lsDisconnected, "Ready (" & newCfg.location & ")")
 
 proc connect*(c: GeminiLiveClient): tuple[ok: bool, err: string] =
   if c.running.load():

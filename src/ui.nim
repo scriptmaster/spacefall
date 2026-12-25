@@ -619,6 +619,8 @@ proc buildDraftCommand(app: AppUi): string =
   var parts: seq[string] = @[]
   if app.draftProject.len > 0:
     parts.add("gcloud config set project " & app.draftProject)
+  if app.draftLocation.len > 0 and app.draftLocation != "global":
+    parts.add("gcloud config set ai/region " & app.draftLocation)
   if app.draftProject.len > 0 and app.draftBillId.len > 0:
     parts.add("gcloud billing projects link " & app.draftProject & " --billing-account=" & app.draftBillId)
   if app.draftProject.len > 0:
@@ -683,12 +685,22 @@ proc settingsWorkerProc(app: AppUi) {.thread.} =
     withLock(app.settingsLock):
       cmd = app.settingsPendingCmd
     let res = runShellCmd(cmd)
+    let refreshedAuth = initGCloudAuth()
+    withLock(app.authLock):
+      app.auth = refreshedAuth
     withLock(app.settingsLock):
       let pfx = if res.ok: "[OK] " else: "[ERR] "
       app.settingsCmdOut = pfx & res.output
     app.settingsBusy.store(false)
     if app.hwnd != nil:
-      discard PostMessageW(app.hwnd, WM_APP_SETTINGS_LOADED, 0, 0)
+      discard PostMessageW(app.hwnd, WM_APP_SETTINGS_LOADED, 2, 0)
+  elif mode == 3:
+    # Background Vertex AI re-warmup after region/project/billing change
+    if app.client != nil:
+      app.client.warmup()
+    app.settingsBusy.store(false)
+    if app.hwnd != nil:
+      discard PostMessageW(app.hwnd, WM_APP_UPDATE, 0, 0)
 
 proc startSettingsWorker(app: AppUi, mode: int32) =
   if app.settingsBusy.load(): return
@@ -705,7 +717,9 @@ proc startSettingsWorker(app: AppUi, mode: int32) =
   app.settingsThreadActive = true
   discard InvalidateRect(app.hwnd, nil, 0)
 
-proc applyDraftSettings(app: AppUi) =
+proc startConnect*(app: AppUi)
+
+proc applyDraftSettings(app: AppUi, preserveCmdOut = false) =
   if app.hSettingsEdit != nil:
     let boxVal = getEditText(app.hSettingsEdit)
     if app.draftBackend == "apikey":
@@ -726,20 +740,34 @@ proc applyDraftSettings(app: AppUi) =
     app.cfg.model = "gemini-live-2.5-flash-native-audio"
 
   app.persistHudState()
+
+  # Clear any stale error cue from a previously failing region/config immediately
+  withLock(app.logLock):
+    app.lastErrCue = ""
+    app.lastCue = ""
+
+  var wasLive = false
   if app.client != nil:
-    if app.client.running.load():
-      app.client.disconnect()
-    app.client.cfg = app.cfg
+    wasLive = app.client.running.load()
     var curAuth: GCloudAuth
     withLock(app.authLock):
       curAuth = app.auth
-    app.client.setAuth(curAuth)
-    app.client.setFps(app.cfg.fps)
-  withLock(app.settingsLock):
-    app.settingsCmdOut = "Saved to " & userConfigPath()
-  app.appendLog(lkSystem, "Settings saved (" &
-    (if app.cfg.backend == "apikey": "API Key" else: app.cfg.project & " / " & app.cfg.billingAccountId) & ")")
+    app.client.resetForConfigChange(app.cfg, curAuth)
+
+  if not preserveCmdOut:
+    withLock(app.settingsLock):
+      app.settingsCmdOut = "Saved & reset Vertex AI (" & app.cfg.location & ") -> " & userConfigPath()
+  app.appendLog(lkSystem, "Vertex AI reconfigured (" &
+    (if app.cfg.backend == "apikey": "API Key" else: app.cfg.project & " / " & app.cfg.location) & ")")
+
+  if wasLive:
+    app.startConnect()
+  else:
+    app.startSettingsWorker(3)
+
   discard InvalidateRect(app.hwnd, nil, 0)
+  if app.hEdit != nil:
+    discard InvalidateRect(app.hEdit, nil, 1)
 
 # ---- Monitor Switching & Placeholder ----
 
@@ -1446,6 +1474,8 @@ proc showSettingsPicker(app: AppUi, which: UiElemId) =
     app.syncSettingsEditBox()
   elif cmd >= PickRegionBase and cmd < PickRegionBase + uint64(RegionPresets.len):
     app.draftLocation = RegionPresets[int(cmd - PickRegionBase)]
+    app.draftCmd = app.buildDraftCommand()
+    app.syncSettingsEditBox()
   elif cmd == MenuMicDefault:
     app.client.audioIn.selectDevice(WAVE_MAPPER)
     app.cfg.micName = ""
@@ -1972,7 +2002,10 @@ proc wndProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM): LRESULT {.s
     return 0
 
   of WM_APP_SETTINGS_LOADED:
-    if wParam == 1'u64:
+    if wParam == 2'u64:
+      # Setup command finished running: apply updated project/region/billing and reset Vertex AI cleanly
+      gApp.applyDraftSettings(preserveCmdOut = true)
+    elif wParam == 1'u64:
       # Auto-populate first open billing account & active project if draft is empty
       withLock(gApp.settingsLock):
         if gApp.draftBillId.len == 0:
@@ -2209,8 +2242,8 @@ proc runSpacefallUi*() =
   createThread(app.authInitThread, authInitWorker, app)
   app.authInitActive = true
 
-  if app.cfg.needsOnboarding():
-    discard PostMessageW(app.hwnd, WM_APP_ONBOARD, 0, 0)
+  # Always start with Activity/Settings drawer hidden/collapsed by default (560x54).
+  # Users can open Settings anytime by clicking the tokens badge, right-clicking, or double-clicking the orb.
 
   var msg: MSG
   while GetMessageW(addr msg, nil, 0, 0) > 0:

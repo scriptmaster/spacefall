@@ -170,6 +170,69 @@ proc getSecondaryMonitor*(monitors: seq[MonitorInfo]): MonitorInfo =
 proc width*(r: RECT): int32 {.inline.} = r.right - r.left
 proc height*(r: RECT): int32 {.inline.} = r.bottom - r.top
 
+proc computeActionRoi*(monRect: RECT, px, py: int32, halfW = 240'i32, halfH = 160'i32): RECT =
+  ## Computes a focused rectangular ROI centered around an action point (px, py),
+  ## clamped cleanly inside `monRect` for formal post-click visual verification.
+  let maxW = max(64'i32, min(halfW * 2, monRect.width))
+  let maxH = max(64'i32, min(halfH * 2, monRect.height))
+  let l = clamp(px - maxW div 2, monRect.left, max(monRect.left, monRect.right - maxW))
+  let t = clamp(py - maxH div 2, monRect.top, max(monRect.top, monRect.bottom - maxH))
+  RECT(left: l, top: t, right: l + maxW, bottom: t + maxH)
+
+proc clampRectToMonitor*(rc, monRect: RECT): RECT =
+  ## Clamps a window rect inside `monRect` for keystroke/typing window-ROI verification.
+  let l = max(rc.left, monRect.left)
+  let t = max(rc.top, monRect.top)
+  let r = min(rc.right, monRect.right)
+  let b = min(rc.bottom, monRect.bottom)
+  if r - l >= 64 and b - t >= 64:
+    RECT(left: l, top: t, right: r, bottom: b)
+  else:
+    monRect
+
+proc captureRectQuickHash*(rc: RECT): uint64 =
+  ## Fast FNV-1a pixel-sample hash of `rc` for formal before/after screen verification
+  ## (detects whether a click, keystroke, or focus change visibly altered the watched screen).
+  let srcW = rc.width
+  let srcH = rc.height
+  if srcW <= 0 or srcH <= 0: return 0'u64
+
+  let hScreenDC = GetDC(nil)
+  if hScreenDC == nil: return 0'u64
+  defer: discard ReleaseDC(nil, hScreenDC)
+
+  let hMemDC = CreateCompatibleDC(hScreenDC)
+  if hMemDC == nil: return 0'u64
+  defer: discard DeleteDC(hMemDC)
+
+  var bmi: BITMAPINFO
+  zeroMem(addr bmi, sizeof(bmi))
+  bmi.bmiHeader.biSize = DWORD(sizeof(BITMAPINFOHEADER))
+  bmi.bmiHeader.biWidth = srcW
+  bmi.bmiHeader.biHeight = -srcH
+  bmi.bmiHeader.biPlanes = 1
+  bmi.bmiHeader.biBitCount = 32
+  bmi.bmiHeader.biCompression = BI_RGB
+
+  var bits: pointer = nil
+  let hBmp = CreateDIBSection(hScreenDC, addr bmi, DIB_RGB_COLORS, addr bits, nil, 0)
+  if hBmp == nil or bits == nil: return 0'u64
+  defer: discard DeleteObject(hBmp)
+
+  let hOld = SelectObject(hMemDC, hBmp)
+  discard BitBlt(hMemDC, 0, 0, srcW, srcH, hScreenDC, rc.left, rc.top, SRCCOPY)
+  discard SelectObject(hMemDC, hOld)
+
+  let pix = cast[ptr UncheckedArray[uint32]](bits)
+  let total = int(srcW) * int(srcH)
+  let stride = max(1, total div 4096)
+  var h: uint64 = 14695981039346656037'u64
+  var i = 0
+  while i < total:
+    h = (h xor uint64(pix[i] and 0x00FFFFFF'u32)) * 1099511628211'u64
+    i += stride
+  return h
+
 proc captureRectToJpeg*(rc: RECT, maxWidth = 1280, quality = 65): seq[byte] =
   ## Captures `rc` (in virtual desktop coordinates), scales to fit `maxWidth`,
   ## and encodes to JPEG bytes purely via Win32 GDI + GDI+ + COM IStream.

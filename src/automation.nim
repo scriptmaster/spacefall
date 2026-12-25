@@ -226,12 +226,38 @@ proc sendKeyEvent*(vk: WORD, keyUp = false, extended = false) =
   inp.u.ki.dwFlags = flags
   discard SendInput(1, addr inp, INT(sizeof(INPUT)))
 
-proc typeUnicodeText*(text: string, st: AutomationState): tuple[ok: bool, err: string] =
+proc isForegroundOnTargetMonitor*(st: AutomationState): tuple[ok: bool, fgHwnd: HWND, title: string] =
+  ## Verifies that the current foreground window belongs to the watched monitor
+  ## (prevents typing/keystrokes from ever landing in a terminal or app on another monitor).
+  let fg = GetForegroundWindow()
+  if fg == nil:
+    return (false, nil, "")
+  var buf: array[512, uint16]
+  let n = GetWindowTextW(fg, addr buf[0], 511)
+  let title = if n > 0: fromWide(buf[0 ..< n]) else: ""
+  var rc: RECT
+  if GetWindowRect(fg, addr rc) == 0:
+    return (false, fg, title)
+  let mon = st.getTargetMonitor()
+  let cx = (rc.left + rc.right) div 2
+  let cy = (rc.top + rc.bottom) div 2
+  let onMon = cx >= mon.left - 32 and cx <= mon.right + 32 and
+              cy >= mon.top - 32 and cy <= mon.bottom + 32
+  (onMon, fg, title)
+
+proc typeUnicodeText*(text: string, st: AutomationState): tuple[ok: bool, err: string, focusChanged: bool] =
+  let fgChk = st.isForegroundOnTargetMonitor()
+  if not fgChk.ok:
+    return (false, "Active window '" & fgChk.title & "' is not on the watched monitor (focus changed)", true)
+  let startFg = fgChk.fgHwnd
   let wide = toWide(text)
   for i in 0 ..< (wide.len - 1): # exclude trailing null
     if isEscPressed() or st.emergencyStopped.load():
       st.emergencyStopped.store(true)
-      return (false, "Typing interrupted by Esc")
+      return (false, "Typing interrupted by Esc", false)
+    # Formal per-character focus guard: if user switches focus mid-typing, stop immediately!
+    if GetForegroundWindow() != startFg:
+      return (false, "Typing aborted immediately because user changed window focus", true)
     let ch = wide[i]
     if ch == uint16('\n'):
       sendKeyEvent(VK_RETURN, false)
@@ -248,7 +274,7 @@ proc typeUnicodeText*(text: string, st: AutomationState): tuple[ok: bool, err: s
     inputs[1].u.ki.dwFlags = KEYEVENTF_UNICODE or KEYEVENTF_KEYUP
     discard SendInput(2, addr inputs[0], INT(sizeof(INPUT)))
     Sleep(6)
-  return (true, "")
+  return (true, "", false)
 
 proc parseKeyName*(name: string): tuple[vk: WORD, extended: bool] =
   let k = name.strip().toLowerAscii()
@@ -287,24 +313,32 @@ proc parseKeyName*(name: string): tuple[vk: WORD, extended: bool] =
         discard
     (0'u16, false)
 
-proc pressKeyCombo*(combo: string, st: AutomationState): tuple[ok: bool, err: string] =
+proc pressKeyCombo*(combo: string, st: AutomationState): tuple[ok: bool, err: string, focusChanged: bool] =
   let chk = st.checkAllowed()
   if not chk.ok:
-    return chk
+    return (false, chk.err, false)
+  let fgChk = st.isForegroundOnTargetMonitor()
+  if not fgChk.ok:
+    return (false, "Active window '" & fgChk.title & "' is not on the watched monitor (focus changed)", true)
+  let startFg = fgChk.fgHwnd
   let parts = combo.split('+')
   var keys: seq[tuple[vk: WORD, extended: bool]] = @[]
   for p in parts:
     let parsed = parseKeyName(p)
     if parsed.vk == 0'u16:
-      return (false, "Unknown key: " & p)
+      return (false, "Unknown key: " & p, false)
     keys.add(parsed)
   for k in keys:
+    if GetForegroundWindow() != startFg:
+      for r in countdown(keys.high, 0):
+        sendKeyEvent(keys[r].vk, true, keys[r].extended)
+      return (false, "Key chord aborted because window focus changed", true)
     sendKeyEvent(k.vk, false, k.extended)
     Sleep(15)
   for i in countdown(keys.high, 0):
     sendKeyEvent(keys[i].vk, true, keys[i].extended)
     Sleep(15)
-  return (true, "")
+  return (true, "", false)
 
 proc getActiveWindowInfo*(monRect: RECT): JsonNode =
   let fg = GetForegroundWindow()
@@ -435,7 +469,7 @@ proc executeToolCall*(st: AutomationState, name: string, args: JsonNode): tuple[
     let txt = args{"text"}.getStr("")
     let res = typeUnicodeText(txt, st)
     if not res.ok:
-      return ("type_text failed: " & res.err, %*{"ok": false, "error": res.err}, false)
+      return ("type_text aborted: " & res.err, %*{"ok": false, "focus_changed_by_user": res.focusChanged, "error": res.err}, true)
     let preview = if txt.len > 32: txt[0 ..< 32] & "..." else: txt
     return ("type_text(\"" & preview & "\")", %*{"ok": true, "length": txt.len}, true)
 
@@ -443,7 +477,7 @@ proc executeToolCall*(st: AutomationState, name: string, args: JsonNode): tuple[
     let keys = args{"keys"}.getStr("")
     let res = pressKeyCombo(keys, st)
     if not res.ok:
-      return ("press_key failed: " & res.err, %*{"ok": false, "error": res.err}, false)
+      return ("press_key aborted: " & res.err, %*{"ok": false, "focus_changed_by_user": res.focusChanged, "error": res.err}, true)
     Sleep(60)
     return ("press_key(" & keys & ")", %*{"ok": true, "keys": keys}, true)
 

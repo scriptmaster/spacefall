@@ -18,7 +18,8 @@
 - `src/gemini_live.nim` — Native WinHTTP Vertex AI / Gemini Live WebSocket client with background `warmup()`, `thinkingConfig.includeThoughts = false`, silent-while-talking action value scoring (`ActionValueThreshold = 0.65`), and dynamic interruption tail.
 - `src/ui.nim` — Minimal `560x54` chromeless single-bar HUD (always **collapsed by default** on startup), clockwise red marching-ants monitor switch overlay, and custom GDI+ rounded `( Activity ) ( Settings )` drawer.
 - `installer/spacefall_setup.nim` — Single-file pure-Nim Windows installer embedding `spacefall.exe` and `README.md`.
-- `tests/test_click_regression.nim` — Pure-Nim offline & live Monitor 2 Win32 + Google Chrome multi-tab regression suite.
+- `tests/test_click_regression.nim` — Pure-Nim offline & live Monitor 2 (`AUOED8F`) Win32, Chrome multi-tab, ROI verification, action queue, focus-guard, region-reset, and collapsed-startup regression suite.
+- `tests/test_live_e2e_workflows.nim` — Pure-Nim end-to-end live Gemini Live workflow test (rotating topics → browser research → Google Drive/Slides → close Slides → Figma on `AUOED8F`).
 - `tools/release.nim` — Pure-Nim GitHub release publisher (`winhttp.dll` + `git credential fill`).
 
 ## 3. Build, Test & Release Commands (Pure Nim)
@@ -35,6 +36,9 @@ nim c -r -d:release --nimcache:".nimcache_tests" -p:src tests/test_click_regress
 # Run live Monitor 2 click & Chrome tab regression tests (strictly non-primary, non-LEN monitor)
 nim c -r -d:release --nimcache:".nimcache_tests" -p:src tests/test_click_regression.nim --live-mon2
 
+# Run live Gemini Live E2E Slides + Figma workflow test (rotating topic every run, strictly AU* monitor)
+nim c -r -d:release --nimcache:".nimcache_e2e" -p:src tests/test_live_e2e_workflows.nim
+
 # Publish GitHub release asset in pure Nim
 nim c -r -d:release --nimcache:".nimcache_rel" -p:src tools/release.nim v0.3.0
 ```
@@ -42,5 +46,6 @@ nim c -r -d:release --nimcache:".nimcache_rel" -p:src tools/release.nim v0.3.0
 ## 4. Safety, Privacy & UI Invariants
 - **Never touch the primary `LEN*` monitor during automated tests**: always assert `not mon.isPrimary` and `not mon.hardwareId.startsWith("LEN")`, and keep live tests strictly on the secondary monitor (`AUOED8F`).
 - **Never expose personal credentials, billing IDs, emails, or tokens**: use sanitized placeholder values in screenshots and never print OAuth/GitHub tokens to logs.
-- **Keep the HUD collapsed by default** (`560x54` single bar) on startup unless first-run onboarding is required.
+- **Keep the HUD collapsed by default** (`560x54` single bar) on startup — ALWAYS hidden by default even when `drawer_open=true` or no billing account is saved.
+- **Formal ROI verification & focus guard**: never blindly chain typing/keystrokes into another monitor or terminal; verify before/after ROI screenshots (or full watched screen fallback) after each step and auto-clear the action queue on unexpected focus change.
 - **Never speak internal thoughts**: keep `thinkingConfig.includeThoughts = false`, skip `part["thought"] == true`, and suppress audio on silent early-action turns.

@@ -10,7 +10,7 @@
 ## SAFETY: Live tests strictly target the NON-PRIMARY, NON-LEN monitor (e.g. AUOED8F) and
 ## assert every coordinate stays strictly outside the primary monitor.
 
-import std/[os, osproc, strutils, math, json, times, locks]
+import std/[os, osproc, strutils, math, json, times, locks, atomics]
 import winapi, config, gcloud_auth, screen_capture, automation, annotations, audio, gemini_live, ui
 
 const
@@ -151,7 +151,43 @@ proc testDebugModeAndPlaceholder() =
   mgr.clearCaptureRoi()
   doAssert not mgr.debugRoiActive
 
-  # 7. HUD position and monitored/watched monitor are saved & restored independently
+  # 7. Region change resets Vertex AI error state, warm session, and endpoint host cleanly
+  cli.setState(lsError, "HTTP 404 from asia-southeast1")
+  doAssert cli.getState() == lsError
+  var cfgUs = defCfg
+  cfgUs.backend = "vertex"
+  cfgUs.project = "my-gcp-project"
+  cfgUs.location = "us-central1"
+  cli.resetForConfigChange(cfgUs, auth)
+  doAssert cli.getState() == lsDisconnected, "resetForConfigChange must clear lsError!"
+  doAssert cli.cfg.location == "us-central1" and cli.cfg.wsHost() == "us-central1-aiplatform.googleapis.com"
+  doAssert not cli.warmedUp.load()
+
+  # 8. Formal ROI crop + screen hash + action queue + focus-on-monitor guard (never type into wrong monitor / terminal!)
+  let clickRoi = computeActionRoi(monRect, 2000, 30, 240, 160)
+  doAssert clickRoi.left >= monRect.left and clickRoi.right <= monRect.right and
+           clickRoi.top >= monRect.top and clickRoi.bottom <= monRect.bottom and
+           clickRoi.width == 480 and clickRoi.height == 320, "Click ROI must stay clamped inside monitor"
+  cli.enqueueAction("click", %*{"x": 200.0, "y": 25.0, "button": "left"})
+  cli.enqueueAction("type_text", %*{"text": "Hello"})
+  doAssert cli.queuedActionCount() == 2 and cli.peekNextQueuedAction() == "click(200,25,left)"
+  let p1 = cli.popNextQueuedAction()
+  doAssert p1.hasItem and p1.item.fnName == "click" and cli.queuedActionCount() == 1
+  doAssert cli.clearActionQueue() == 1 and cli.queuedActionCount() == 0
+
+  let h1 = captureRectQuickHash(monRect)
+  doAssert h1 != 0'u64, "captureRectQuickHash must return non-zero hash for live monitor"
+  let offMonSt = newAutomationState(RECT(left: 99999, top: 99999, right: 101919, bottom: 101079), enabled = true)
+  let fgOff = offMonSt.isForegroundOnTargetMonitor()
+  doAssert not fgOff.ok, "Foreground window must NOT match an unrelated monitor!"
+  let (_, typeBlockedResp, _) = executeToolCall(offMonSt, "type_text", %*{"text": "MUST_NOT_TYPE_INTO_TERMINAL"})
+  doAssert not typeBlockedResp["ok"].getBool(true) and typeBlockedResp["focus_changed_by_user"].getBool(false),
+    "type_text must refuse to type when foreground window is off the watched monitor!"
+  let (_, keyBlockedResp, _) = executeToolCall(offMonSt, "press_key", %*{"keys": "ctrl+w"})
+  doAssert not keyBlockedResp["ok"].getBool(true) and keyBlockedResp["focus_changed_by_user"].getBool(false),
+    "press_key must refuse to send shortcuts when foreground window is off the watched monitor!"
+
+  # 9. HUD position and monitored/watched monitor are saved & restored independently
   let tmpIni = getTempDir() / ("sf_sep_mon_" & $int(epochTime()) & ".ini")
   defer:
     try: removeFile(tmpIni)
@@ -510,13 +546,13 @@ proc runLiveHudTokensClickTest(mon2: MonitorInfo) =
   var cfg = defaultConfig()
   cfg.backend = "vertex"
   cfg.project = "my-gcp-project"
-  cfg.billingAccountId = "012345-ABCDEF-678901"
-  cfg.billingAccountName = "Primary Billing"
+  cfg.billingAccountId = "" # Even with empty billing account AND drawer_open=true, HUD MUST start hidden/collapsed (54px)!
+  cfg.billingAccountName = ""
   cfg.watchMonitor = "secondary"
   cfg.watchMonitorName = mon2.hardwareId
   cfg.showUsageBesideMic = true
   cfg.activeCurrencies = @["INR", "USD"]
-  cfg.drawerOpen = true # Even if INI has drawer_open=true, HUD MUST start collapsed (54px)!
+  cfg.drawerOpen = true
   cfg.hudX = mon2.bounds.left + 640
   cfg.hudY = mon2.bounds.top + 90
   saveConfig(cfg, tmpIni)
