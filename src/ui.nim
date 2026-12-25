@@ -31,6 +31,7 @@ const
   MenuIdleSpeak = 1005'u64
   MenuEarlyAction = 1014'u64
   MenuClearAnnots = 1015'u64
+  MenuDebugMode = 1016'u64
   MenuWatchMonBase = 2000'u64
   MenuMicDefault = 2999'u64
   MenuMicBase = 3000'u64
@@ -144,6 +145,10 @@ type
     logLock*: Lock
     logs*: seq[LogEntry]
     lastCue*: string
+    lastToolCue*: string
+    lastErrCue*: string
+    lastUserText*: string
+    lastUserTextUntilMs*: int64
 
     # Settings tab async gcloud discovery & command execution
     settingsLock*: Lock
@@ -542,11 +547,22 @@ proc appendLog*(app: AppUi, kind: LogKind, msg: string) {.gcsafe.} =
       app.logs.delete(0)
     app.scrollOffset = 0
     case kind
-    of lkError: app.lastCue = "Error: " & msg
-    of lkTool: app.lastCue = "Action: " & msg
-    of lkGemini: app.lastCue = msg
-    of lkSystem: app.lastCue = msg
-    of lkUser: discard
+    of lkError:
+      app.lastCue = "Error: " & msg
+      app.lastErrCue = "Error: " & msg
+    of lkTool:
+      app.lastToolCue = "Action: " & msg
+      if app.client != nil and app.client.debugMode.load():
+        app.lastCue = app.lastToolCue
+    of lkGemini:
+      app.lastCue = msg
+    of lkSystem:
+      app.lastCue = msg
+    of lkUser:
+      # Show what the user is talking or typing cleanly in the HUD bar placeholder
+      let merged = if app.logs.len > 0 and app.logs[^1].kind == lkUser: app.logs[^1].text else: msg
+      app.lastUserText = if merged.len > 72: "..." & merged[merged.len - 69 .. ^1] else: merged
+      app.lastUserTextUntilMs = uiNowMs() + 4500'i64
   if app.hwnd != nil:
     discard PostMessageW(app.hwnd, WM_APP_UPDATE, 0, 0)
 
@@ -691,6 +707,7 @@ proc persistHudState(app: AppUi) =
     app.cfg.visionEnabled = app.client.visionOn.load()
     app.cfg.controlEnabled = app.client.autoState.enabled.load()
     app.cfg.earlyActionEnabled = app.client.earlyActionOn.load()
+    app.cfg.debugMode = app.client.debugMode.load()
   saveConfig(app.cfg)
 
 proc buildDraftCommand(app: AppUi): string =
@@ -856,34 +873,56 @@ proc switchWatchMonitor*(app: AppUi) =
       break
   app.selectWatchMonitor(curIdx + 1)
 
-proc getPlaceholderCue(app: AppUi): string =
-  let monName = app.watchMonitorFullName()
-  if app.monitorNoticeText.len > 0 and uiNowMs() < app.monitorNoticeUntilMs:
-    return app.monitorNoticeText
-  let st = if app.client != nil: app.client.getState() else: lsDisconnected
-  if app.disconnecting.load():
+proc formatHudPlaceholder*(monName: string, st: LiveState, debugMode: bool,
+                           connecting, disconnecting, micMuted: bool,
+                           statusText, monitorNotice, userText, toolCue, errCue: string): string =
+  ## Formats the HUD textbox placeholder.
+  ## Unless debugMode is ON, never shows internal tool progress (take_screenshot, click, Acting...)
+  ## — only shows what the user is talking or typing (or clean idle/listening cue).
+  if monitorNotice.len > 0:
+    return monitorNotice
+  if disconnecting:
     return "Disconnecting..."
-  if app.connecting.load() or st == lsConnecting:
-    let stTxt = if app.client != nil: app.client.getStatusText() else: ""
-    if stTxt.len > 0:
-      if stTxt.startsWith("Loading") or stTxt.startsWith("Connecting"):
-        return stTxt
-      return "Loading: " & stTxt
+  if connecting or st == lsConnecting:
+    if statusText.len > 0:
+      if statusText.startsWith("Loading") or statusText.startsWith("Connecting"):
+        return statusText
+      return "Loading: " & statusText
     return "Loading Gemini Live [" & monName & "]..."
-  withLock(app.logLock):
-    if app.lastCue.len > 0 and (st == lsError or st == lsActing):
-      return app.lastCue
-  case st
-  of lsLive:
-    let muted = app.client != nil and app.client.audioIn.isMuted()
-    if muted: return "Live [" & monName & ", muted] — type..."
-    else: return "Listening [" & monName & "] — speak or type..."
-  of lsActing:
-    return "Acting on " & monName & "..."
-  of lsError:
+  if st == lsError:
+    if errCue.len > 0: return errCue
     return "Connection error — click icon to retry"
+  if debugMode and st == lsActing:
+    if toolCue.len > 0: return toolCue
+    return "Acting on " & monName & "..."
+  if userText.len > 0:
+    return userText
+  case st
+  of lsLive, lsActing:
+    if micMuted: return "Live [" & monName & ", muted] — type..."
+    else: return "Listening [" & monName & "] — speak or type..."
   else:
     return "Ask Spacefall [" & monName & "]..."
+
+proc getPlaceholderCue(app: AppUi): string =
+  let monName = app.watchMonitorFullName()
+  let now = uiNowMs()
+  let monNotice = if app.monitorNoticeText.len > 0 and now < app.monitorNoticeUntilMs: app.monitorNoticeText else: ""
+  let st = if app.client != nil: app.client.getState() else: lsDisconnected
+  let dbgOn = app.client != nil and app.client.debugMode.load()
+  let stTxt = if app.client != nil: app.client.getStatusText() else: ""
+  let muted = app.client != nil and app.client.audioIn.isMuted()
+  var uTxt, tCue, eCue: string
+  withLock(app.logLock):
+    if app.lastUserText.len > 0 and now < app.lastUserTextUntilMs:
+      uTxt = app.lastUserText
+    tCue = app.lastToolCue
+    eCue = app.lastErrCue
+  formatHudPlaceholder(
+    monName, st, dbgOn,
+    app.connecting.load(), app.disconnecting.load(), muted,
+    stTxt, monNotice, uTxt, tCue, eCue
+  )
 
 # ---- Background Connect & Auth Workers ----
 
@@ -1509,6 +1548,8 @@ proc showContextMenu(app: AppUi) =
   addItem(hMenu, MenuControl, "Desktop Control (Click / Type)", ctrlOn)
   addItem(hMenu, MenuIdleSpeak, "Idle Screen Commentary", idleOn)
   addItem(hMenu, MenuEarlyAction, "Early Action (2-3 Words / 1s)", earlyOn)
+  let dbgOn = app.client != nil and app.client.debugMode.load()
+  addItem(hMenu, MenuDebugMode, "Debug Mode (Show Capture ROI & Actions)", dbgOn)
   addItem(hMenu, MenuClearAnnots, "Clear Desktop Annotations")
 
   # Microphone submenu directly above Watch monitor list
@@ -1625,9 +1666,26 @@ proc showContextMenu(app: AppUi) =
     app.client.earlyActionOn.store(nextEarly)
     app.persistHudState()
     app.appendLog(lkSystem, if nextEarly: "Early incremental action ON (2-3 words / 1s)" else: "Early incremental action OFF")
+  of MenuDebugMode:
+    let nextDbg = not app.client.debugMode.load()
+    app.client.debugMode.store(nextDbg)
+    app.cfg.debugMode = nextDbg
+    app.persistHudState()
+    if nextDbg:
+      let roi = app.watchMonitor.bounds
+      let dstW = if roi.width > app.cfg.maxWidth and app.cfg.maxWidth > 0: int32(app.cfg.maxWidth) else: roi.width
+      let dstH = if roi.width > 0: max(1'i32, int32((int64(roi.height) * int64(dstW)) div int64(roi.width))) else: roi.height
+      if app.annotMgr != nil:
+        app.annotMgr.showCaptureRoi(roi, "DEBUG ROI: " & $roi.width & "x" & $roi.height & " -> " & $dstW & "x" & $dstH & " JPEG", 4000)
+      app.appendLog(lkSystem, "Debug Mode ON (showing rectangular capture ROI & tool actions)")
+    else:
+      if app.annotMgr != nil:
+        app.annotMgr.clearCaptureRoi()
+      app.appendLog(lkSystem, "Debug Mode OFF (hiding capture ROI & tool progress)")
   of MenuClearAnnots:
     if app.annotMgr != nil:
       app.annotMgr.clearAll()
+      app.annotMgr.clearCaptureRoi()
     app.appendLog(lkSystem, "Desktop annotations cleared.")
   of MenuMicDefault:
     app.client.audioIn.selectDevice(WAVE_MAPPER)
@@ -1900,6 +1958,13 @@ proc wndProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM): LRESULT {.s
         gApp.monitorNoticeText = ""
         if gApp.hEdit != nil and GetWindowTextLengthW(gApp.hEdit) == 0:
           discard InvalidateRect(gApp.hEdit, nil, 1)
+      var expiredUser = false
+      withLock(gApp.logLock):
+        if gApp.lastUserText.len > 0 and uiNowMs() >= gApp.lastUserTextUntilMs:
+          gApp.lastUserText = ""
+          expiredUser = true
+      if expiredUser and gApp.hEdit != nil and GetWindowTextLengthW(gApp.hEdit) == 0:
+        discard InvalidateRect(gApp.hEdit, nil, 1)
       discard InvalidateRect(hwnd, nil, 0)
     elif wParam == TimerBillingId:
       gApp.refreshBillingSnapshot()

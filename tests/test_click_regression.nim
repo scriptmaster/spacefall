@@ -11,7 +11,7 @@
 ## assert every coordinate stays strictly outside the primary monitor.
 
 import std/[os, osproc, strutils, math, json, times, locks]
-import winapi, screen_capture, automation, annotations, audio, gemini_live
+import winapi, config, screen_capture, automation, annotations, audio, gemini_live, ui
 
 const
   WM_RBUTTONDOWN = 0x0204'u32
@@ -84,6 +84,45 @@ proc testValueScoringAndAudio() =
   let ratio = float64(nSamples) / float64(max(1, fast.len div 2))
   doAssert ratio > 1.50 and ratio < 1.90, "Unexpected WSOLA speedup ratio: " & $ratio
   echo "  PASS: Action value scoring & WSOLA 2x speed-ramp (" & formatFloat(ratio, ffDecimal, 2) & "x) verified."
+
+proc testDebugModeAndPlaceholder() =
+  echo "[TEST] Debug mode default, ROI rectangle state, and user-only HUD placeholder..."
+  # 1. Default config must have Debug Mode OFF and HUD collapsed
+  let defCfg = defaultConfig()
+  doAssert not defCfg.debugMode, "Debug mode must be OFF by default"
+  doAssert not defCfg.drawerOpen, "HUD drawer must be collapsed by default"
+
+  # 2. When Debug Mode is OFF, NEVER show take_screenshot / click / Acting in placeholder
+  let pUser = formatHudPlaceholder("AUOED8F", lsActing, debugMode = false,
+    connecting = false, disconnecting = false, micMuted = false,
+    statusText = "Executing desktop action...", monitorNotice = "",
+    userText = "click the second chrome tab", toolCue = "Action: take_screenshot", errCue = "")
+  doAssert pUser == "click the second chrome tab", "Expected user speech in placeholder, got: " & pUser
+  doAssert not pUser.toLowerAscii().contains("screenshot") and not pUser.toLowerAscii().contains("acting")
+
+  let pIdle = formatHudPlaceholder("AUOED8F", lsActing, debugMode = false,
+    connecting = false, disconnecting = false, micMuted = false,
+    statusText = "Executing desktop action...", monitorNotice = "",
+    userText = "", toolCue = "Action: click(210,20,left)", errCue = "")
+  doAssert pIdle.startsWith("Listening [AUOED8F]"), "Expected clean Listening cue when debug OFF, got: " & pIdle
+  doAssert not pIdle.toLowerAscii().contains("click") and not pIdle.toLowerAscii().contains("screenshot")
+
+  # 3. When Debug Mode is ON, tool progress (take_screenshot / click) IS shown
+  let pDbg = formatHudPlaceholder("AUOED8F", lsActing, debugMode = true,
+    connecting = false, disconnecting = false, micMuted = false,
+    statusText = "Executing desktop action...", monitorNotice = "",
+    userText = "click the second chrome tab", toolCue = "Action: take_screenshot", errCue = "")
+  doAssert pDbg == "Action: take_screenshot", "Expected tool cue when debug ON, got: " & pDbg
+
+  # 4. Rectangular ROI state toggles cleanly on AnnotationManager
+  let monRect = RECT(left: 1920, top: 0, right: 3840, bottom: 1080)
+  let mgr = AnnotationManager(monRect: monRect)
+  initLock(mgr.lock)
+  mgr.showCaptureRoi(monRect, "DEBUG ROI: 1920x1080 -> 1280x720 JPEG", 3000)
+  doAssert mgr.debugRoiActive and mgr.debugRoiRect.left == 1920 and mgr.debugRoiRect.width == 1920 and mgr.debugRoiRect.height == 1080
+  mgr.clearCaptureRoi()
+  doAssert not mgr.debugRoiActive
+  echo "  PASS: Debug mode ROI rectangle & user-only placeholder filtering verified (8 assertions)."
 
 # ---- Suite B: Live Monitor 2 Win32 Click Grid & Real Chrome Tab Regression Tests ----
 
@@ -188,10 +227,11 @@ proc runLiveWin32ClickGridTest(mon2: MonitorInfo) =
   discard UpdateWindow(gTargetHwnd)
   pumpMessages(150)
 
-  # Create live SpacefallAnnotationOverlay on Monitor 2 to prove annotations NEVER block clicks!
+  # Create live SpacefallAnnotationOverlay on Monitor 2 (with Debug ROI rectangle active!) to prove it NEVER blocks clicks!
   let annotMgr = initAnnotationOverlay(mon2.bounds)
   defer:
     if annotMgr != nil: annotMgr.destroyOverlay()
+  annotMgr.showCaptureRoi(mon2.bounds, "DEBUG ROI: " & $mon2.bounds.width & "x" & $mon2.bounds.height, 15000)
   annotMgr.addBox(100, 100, 600, 500, "Click-Through Verification Overlay", "teal", 15000)
   pumpMessages(150)
 
@@ -410,6 +450,7 @@ when isMainModule:
   enablePerMonitorDpiAwareness()
   testVirtualDesktopMath()
   testValueScoringAndAudio()
+  testDebugModeAndPlaceholder()
 
   var runLive = false
   for i in 1 .. paramCount():

@@ -32,6 +32,10 @@ type
     monRect*: RECT
     lock*: Lock
     items*: seq[AnnotItem]
+    debugRoiActive*: bool
+    debugRoiRect*: RECT
+    debugRoiLabel*: string
+    debugRoiExpiresMs*: int64
 
 var gAnnot*: AnnotationManager
 
@@ -125,6 +129,9 @@ proc renderOverlayLayered(mgr: AnnotationManager) =
 
   let now = annotNowMs()
   var active: seq[AnnotItem] = @[]
+  var showRoi = false
+  var roiRect: RECT
+  var roiLabel = ""
   withLock(mgr.lock):
     var kept: seq[AnnotItem] = @[]
     for it in mgr.items:
@@ -132,6 +139,12 @@ proc renderOverlayLayered(mgr: AnnotationManager) =
         kept.add(it)
     mgr.items = kept
     active = kept
+    if mgr.debugRoiActive and mgr.debugRoiExpiresMs > now:
+      showRoi = true
+      roiRect = mgr.debugRoiRect
+      roiLabel = mgr.debugRoiLabel
+    elif mgr.debugRoiActive:
+      mgr.debugRoiActive = false
 
   let screenDC = GetDC(nil)
   if screenDC == nil: return
@@ -228,6 +241,32 @@ proc renderOverlayLayered(mgr: AnnotationManager) =
       of akText:
         drawCalloutPill(g, it.text, px1, py1, col, cfloat(w))
 
+    # Debug Mode: draw the exact rectangular screenshot capture ROI + corner brackets + badge
+    if showRoi:
+      let rx = clamp(cfloat(roiRect.left - mgr.monRect.left) + 3.0'f32, 3.0'f32, cfloat(w - 12))
+      let ry = clamp(cfloat(roiRect.top - mgr.monRect.top) + 3.0'f32, 3.0'f32, cfloat(h - 12))
+      let rw = max(24.0'f32, min(cfloat(roiRect.width) - 6.0'f32, cfloat(w) - rx - 3.0'f32))
+      let rh = max(24.0'f32, min(cfloat(roiRect.height) - 6.0'f32, cfloat(h) - ry - 3.0'f32))
+      let roiCol = ARGB(235, 251, 168, 48) # Crisp debug amber rectangle
+      let roiGlow = ARGB(72, 251, 168, 48)
+      strokeRR(g, rx, ry, rw, rh, 6.0, roiGlow, 7.0)
+      strokeRR(g, rx, ry, rw, rh, 6.0, roiCol, 2.5)
+      # Corner bracket accents
+      let brk = 26.0'f32
+      var pCorner: GpPen = nil
+      if GdipCreatePen1(ARGB(255, 56, 189, 248), 4.0, UnitPixel, addr pCorner) == 0 and pCorner != nil:
+        discard GdipDrawLine(g, pCorner, rx, ry, rx + brk, ry)
+        discard GdipDrawLine(g, pCorner, rx, ry, rx, ry + brk)
+        discard GdipDrawLine(g, pCorner, rx + rw, ry, rx + rw - brk, ry)
+        discard GdipDrawLine(g, pCorner, rx + rw, ry, rx + rw, ry + brk)
+        discard GdipDrawLine(g, pCorner, rx, ry + rh, rx + brk, ry + rh)
+        discard GdipDrawLine(g, pCorner, rx, ry + rh, rx, ry + rh - brk)
+        discard GdipDrawLine(g, pCorner, rx + rw, ry + rh, rx + rw - brk, ry + rh)
+        discard GdipDrawLine(g, pCorner, rx + rw, ry + rh, rx + rw, ry + rh - brk)
+        discard GdipDeletePen(pCorner)
+      if roiLabel.len > 0:
+        drawCalloutPill(g, roiLabel, rx + 185.0'f32, ry + 14.0'f32, roiCol, cfloat(w))
+
     discard GdipDeleteGraphics(g)
 
   var ptDst = POINT(x: mgr.monRect.left, y: mgr.monRect.top)
@@ -246,7 +285,7 @@ proc annotWndProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM): LRESUL
     if wParam == TimerAnnotId and gAnnot != nil:
       var hasAny = false
       withLock(gAnnot.lock):
-        hasAny = gAnnot.items.len > 0
+        hasAny = gAnnot.items.len > 0 or gAnnot.debugRoiActive
       if hasAny:
         gAnnot.renderOverlayLayered()
     return 0
@@ -323,6 +362,25 @@ proc addCircle*(mgr: AnnotationManager, x, y, radius: float, label, colorName: s
     text: label, color: parseAnnotColor(colorName),
     expiresAtMs: annotNowMs() + int64(clamp(durationMs, 800, 30000))
   ))
+
+proc showCaptureRoi*(mgr: AnnotationManager, roiRect: RECT, label: string, durationMs = 2500) {.gcsafe.} =
+  ## Displays the exact rectangular ROI being captured for screenshots when Debug Mode is enabled.
+  if mgr == nil: return
+  withLock(mgr.lock):
+    mgr.debugRoiActive = true
+    mgr.debugRoiRect = roiRect
+    mgr.debugRoiLabel = label
+    mgr.debugRoiExpiresMs = annotNowMs() + int64(clamp(durationMs, 400, 15000))
+  if mgr.hwnd != nil:
+    discard PostMessageW(mgr.hwnd, WM_ANNOT_REFRESH, 0, 0)
+
+proc clearCaptureRoi*(mgr: AnnotationManager) {.gcsafe.} =
+  if mgr == nil: return
+  withLock(mgr.lock):
+    mgr.debugRoiActive = false
+    mgr.debugRoiLabel = ""
+  if mgr.hwnd != nil:
+    discard PostMessageW(mgr.hwnd, WM_ANNOT_REFRESH, 0, 0)
 
 proc clearAll*(mgr: AnnotationManager) {.gcsafe.} =
   if mgr == nil: return

@@ -31,6 +31,7 @@ type
     controlEnabled*: bool
     visionEnabled*: bool
     earlyActionEnabled*: bool   ## Act on first 2-3 words & incrementally every 1s
+    debugMode*: bool            ## Show capture ROI rectangle & tool progress cues
     fps*: float64               ## 0.2, 1.0, 4.0, 30.0, 60.0
     idleCommentarySec*: int     ## Seconds of idle before narrating the watched screen (0 = off)
     jpegQuality*: int
@@ -132,6 +133,7 @@ proc defaultConfig*(): SpacefallConfig =
     controlEnabled: true,
     visionEnabled: true,
     earlyActionEnabled: true,
+    debugMode: false,
     fps: 1.0,
     idleCommentarySec: 12,
     jpegQuality: 65,
@@ -225,6 +227,7 @@ usd_to_inr=$31
 show_usage_beside_mic=$32
 active_currencies=$33
 recent_currencies=$34
+debug_mode=$35
 """ % [
     cfg.backend,
     cfg.project,
@@ -259,7 +262,8 @@ recent_currencies=$34
     formatFloat(cfg.usdToInr, ffDecimal, 1),
     $cfg.showUsageBesideMic,
     cfg.activeCurrencies.join(","),
-    cfg.recentCurrencies.join(",")
+    cfg.recentCurrencies.join(","),
+    $cfg.debugMode
   ]
   try:
     let parent = parentDir(target)
@@ -305,6 +309,7 @@ proc loadConfig*(): SpacefallConfig =
         of "control_enabled": result.controlEnabled = v.toLowerAscii() in ["true", "1", "yes"]
         of "vision_enabled": result.visionEnabled = v.toLowerAscii() in ["true", "1", "yes"]
         of "early_action_enabled": result.earlyActionEnabled = v.toLowerAscii() in ["true", "1", "yes"]
+        of "debug_mode": result.debugMode = v.toLowerAscii() in ["true", "1", "yes"]
         of "fps":
           try: result.fps = clamp(parseFloat(v), 0.1, 60.0)
           except ValueError: discard

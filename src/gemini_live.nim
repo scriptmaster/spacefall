@@ -46,6 +46,7 @@ type
     frameIntervalMs*: Atomic[int32]
     idleNarrationOn*: Atomic[bool]
     earlyActionOn*: Atomic[bool]
+    debugMode*: Atomic[bool]
     turnInFlight*: Atomic[bool]
     silentActionTurn*: Atomic[bool]
     interruptTailActive*: Atomic[bool]
@@ -192,6 +193,7 @@ proc newGeminiLiveClient*(cfg: SpacefallConfig, auth: GCloudAuth, monRect: RECT,
   result.frameIntervalMs.store(fpsToIntervalMs(cfg.fps))
   result.idleNarrationOn.store(cfg.idleCommentarySec > 0)
   result.earlyActionOn.store(cfg.earlyActionEnabled)
+  result.debugMode.store(cfg.debugMode)
   result.turnInFlight.store(false)
   result.silentActionTurn.store(false)
   result.interruptTailActive.store(false)
@@ -478,7 +480,13 @@ proc buildSetupPayload(cfg: SpacefallConfig): JsonNode =
 proc sendScreenFrame*(c: GeminiLiveClient) =
   if not c.running.load() or not c.setupReady.load():
     return
-  let jpg = captureRectToJpeg(c.autoState.getTargetMonitor(), c.cfg.maxWidth, c.cfg.jpegQuality)
+  let roi = c.autoState.getTargetMonitor()
+  if c.debugMode.load() and c.annotMgr != nil:
+    let dstW = if roi.width > c.cfg.maxWidth and c.cfg.maxWidth > 0: int32(c.cfg.maxWidth) else: roi.width
+    let dstH = if roi.width > 0: max(1'i32, int32((int64(roi.height) * int64(dstW)) div int64(roi.width))) else: roi.height
+    let roiLabel = "DEBUG ROI: " & $roi.width & "x" & $roi.height & " -> " & $dstW & "x" & $dstH & " JPEG"
+    c.annotMgr.showCaptureRoi(roi, roiLabel, max(1500, int(c.frameIntervalMs.load()) + 600))
+  let jpg = captureRectToJpeg(roi, c.cfg.maxWidth, c.cfg.jpegQuality)
   if jpg.len == 0:
     return
   var rawStr = newString(jpg.len)
@@ -930,7 +938,9 @@ proc handleServerMessage(c: GeminiLiveClient, rawJson: string) =
   if node.hasKey("toolCall") and node["toolCall"].hasKey("functionCalls"):
     c.touchActivity()
     c.turnInFlight.store(true)
-    c.setState(lsActing, "Executing desktop action...")
+    let dbgOn = c.debugMode.load()
+    if dbgOn:
+      c.setState(lsActing, "Executing desktop action...")
     var responses = newJArray()
     var wantFrame = false
     for fc in node["toolCall"]["functionCalls"]:
@@ -993,11 +1003,13 @@ proc handleServerMessage(c: GeminiLiveClient, rawJson: string) =
         summary = "clear_annotations()"
         respObj = %*{"ok": true}
       else:
-        if fnName == "click" and c.annotMgr != nil:
+        if fnName == "click" and dbgOn and c.annotMgr != nil:
           c.annotMgr.addCircle(fnArgs{"x"}.getFloat(500.0), fnArgs{"y"}.getFloat(500.0), 22.0, "", "teal", 1200)
         (summary, respObj, needFrame) = executeToolCall(c.autoState, fnName, fnArgs)
 
-      c.emitLog(lkTool, summary)
+      # Only emit tool progress (take_screenshot, click, etc.) when Debug Mode is enabled!
+      if dbgOn:
+        c.emitLog(lkTool, summary)
       if needFrame:
         wantFrame = true
       var fr = %*{
