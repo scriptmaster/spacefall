@@ -2,6 +2,10 @@
 import std/[json, base64, locks, atomics, strutils, times]
 import winapi, config, gcloud_auth, audio, screen_capture, automation, annotations
 
+const
+  ActionValueThreshold* = 0.65
+  MaxInterruptTailWords* = 6'i32
+
 type
   LiveState* = enum
     lsDisconnected
@@ -44,6 +48,11 @@ type
     earlyActionOn*: Atomic[bool]
     turnInFlight*: Atomic[bool]
     silentActionTurn*: Atomic[bool]
+    interruptTailActive*: Atomic[bool]
+    interruptTailDone*: Atomic[bool]
+    interruptTailWords*: Atomic[int32]
+    interruptTailSpeedMilli*: Atomic[int32]
+    interruptTailStartMs*: Atomic[int64]
     lastActivityMs*: Atomic[int64]
     lastUserSpeechMs*: Atomic[int64]
     warmedUp*: Atomic[bool]
@@ -56,6 +65,7 @@ type
     lastWordMs: int64
     lastEarlyDispatchMs: int64
     lastDispatchedWords: int
+    lastActionValueScore: float64
     utteranceDispatched: bool
 
     usageLock: Lock
@@ -184,6 +194,11 @@ proc newGeminiLiveClient*(cfg: SpacefallConfig, auth: GCloudAuth, monRect: RECT,
   result.earlyActionOn.store(cfg.earlyActionEnabled)
   result.turnInFlight.store(false)
   result.silentActionTurn.store(false)
+  result.interruptTailActive.store(false)
+  result.interruptTailDone.store(false)
+  result.interruptTailWords.store(0)
+  result.interruptTailSpeedMilli.store(1000)
+  result.interruptTailStartMs.store(0)
   result.lastActivityMs.store(nowMs())
   result.lastUserSpeechMs.store(0)
   result.warmedUp.store(false)
@@ -231,8 +246,8 @@ proc buildSetupPayload(cfg: SpacefallConfig): JsonNode =
     "STRICT SPEECH OUTPUT RULE: ONLY speak aloud for (1) direct, concise user-facing answers/results after the user finishes speaking, or (2) natural screen reading and describing what is visible on the watched monitor. " &
     "NEVER speak internal thinking, planning, meta-commentary, or decision narration aloud — never say phrases like 'no action needed', 'no complex actions needed', 'waiting for the user to finish', 'evaluating the request', or 'I will stay silent'. Keep all internal reasoning completely unspoken. " &
     "You receive live screenshots of the watched monitor. All screen coordinates (x, y) use a normalized 0 to 1000 scale where (0, 0) is top-left and (1000, 1000) is bottom-right of the watched monitor. " &
-    "SILENT EARLY INCREMENTAL ACTION: While the user is STILL talking, NEVER speak — stay completely silent — and ONLY execute safe desktop tool calls or draw visual screen annotations immediately when the user's intent is actionable from their first 2 to 3 words. " &
-    "Incremental ~1-second updates carry the FULL cumulative transcript from word 1 so you always retain complete context; if later words refine or reverse direction ('actually...', 'wait, instead...', 'no, open...'), silently pivot tool calls to match the updated instruction. Wait until the user finishes talking before speaking any reply. " &
+    "SILENT EARLY INCREMENTAL ACTION: While the user is STILL talking, NEVER speak — stay completely silent — and ONLY execute a safe desktop tool call or visual screen annotation if the user's partial words already express a high-value, concrete action (e.g., opening an app, clicking a specific UI element, highlighting a target). If no meaningful action is requested (e.g., greetings, questions like 'what do I call you, can I call you Space?'), do NOT call any tools and simply wait to answer naturally once the user finishes talking or pauses at a comma/longer pause. " &
+    "Incremental ~1-second updates carry the FULL cumulative transcript from word 1 so you always retain complete context; if later words refine or reverse direction ('actually...', 'wait, instead...', 'no, open...'), silently pivot tool calls to match the updated instruction. " &
     "DESKTOP ANNOTATIONS (SKYDIVE STYLE): Draw glowing visual annotations directly on the user's desktop using annotate_box, annotate_arrow, annotate_text, annotate_circle, and clear_annotations to highlight buttons, point out code/UI elements, or write floating notes on screen. " &
     "SCREEN READING & IDLE COMMENTARY: When reading the screen or when the session is idle (no recent user input and no pending tool action), speak aloud in 1 to 2 clear, natural sentences describing what you currently see on the watched screen without calling any tools. " &
     "Use your tools (click, move_mouse, drag, scroll, type_text, press_key, open_app, get_active_window, wait_ms, take_screenshot, annotate_box, annotate_arrow, annotate_text, annotate_circle, clear_annotations) whenever helpful. " &
@@ -493,6 +508,10 @@ proc sendTextPrompt*(c: GeminiLiveClient, text: string): bool =
     return false
   c.touchActivity()
   c.silentActionTurn.store(false)
+  c.interruptTailActive.store(false)
+  c.interruptTailDone.store(false)
+  c.interruptTailWords.store(0)
+  c.interruptTailSpeedMilli.store(1000)
   c.turnInFlight.store(true)
   c.emitLog(lkUser, clean)
   let msg = %*{
@@ -513,6 +532,20 @@ proc countWords(s: string): int =
     if tok.len > 0:
       inc result
 
+proc triggerInterruptTail(c: GeminiLiveClient) =
+  ## When the user interrupts mid-response, finish up to <=6 remaining words
+  ## (or until the next comma/clause boundary) at dynamically increasing speed up to 2x,
+  ## so a complete value phrase lands cleanly before pivoting to the user's new input.
+  if c.silentActionTurn.load():
+    return
+  if not c.interruptTailActive.load() and c.audioOut.isPlaying():
+    c.interruptTailActive.store(true)
+    c.interruptTailDone.store(false)
+    c.interruptTailWords.store(0)
+    c.interruptTailSpeedMilli.store(1400) # Start at 1.4x and dynamically accelerate up to 2.0x
+    c.interruptTailStartMs.store(nowMs())
+    discard c.audioOut.accelerateTailOnInterrupt(maxSourceMs = 1350, startSpeed = 1.35, endSpeed = 2.0)
+
 proc hasCourseCorrection(chunk: string): bool =
   let low = " " & chunk.toLowerAscii() & " "
   for kw in [" actually ", " instead ", " wait ", " no ", " cancel ", " stop ", " never mind", " nevermind", " scratch that", " change "]:
@@ -520,39 +553,120 @@ proc hasCourseCorrection(chunk: string): bool =
       return true
   return false
 
-proc hasActionIntent(text: string): bool =
-  ## Only trigger silent mid-speech early action turns when the user's partial words
-  ## signal an actual desktop/annotation action (not purely conversational speech).
-  let low = " " & text.toLowerAscii() & " "
-  for kw in [
-    " open ", " launch ", " start ", " run ", " click ", " double click ", " right click ",
-    " tap ", " press ", " hit ", " type ", " write ", " enter ", " search ", " scroll ",
-    " move ", " drag ", " close ", " switch ", " go to ", " navigate ", " copy ", " paste ",
-    " select ", " minimize ", " maximize ", " highlight ", " circle ", " arrow ", " point ",
-    " annotate ", " draw ", " box ", " clear ", " mark ", " show me where "
-  ]:
-    if low.contains(kw):
-      return true
-  return false
+proc computeActionValueScore*(fullText, latestChunk: string, alreadyDispatched: bool): tuple[score: float64, isPivot: bool, reason: string] =
+  ## Scores whether the user's cumulative partial speech contains a concrete, high-value
+  ## desktop/annotation action worth executing early (>= ActionValueThreshold = 0.65).
+  ## Purely conversational speech (e.g. "hello what do i call you spacefall, can i call u space?")
+  ## scores near 0.0 so no unnecessary action or mid-speech turn is triggered.
+  let cleaned = fullText.toLowerAscii().replace(",", " ").replace(".", " ").replace("?", " ").replace("!", " ")
+  var words: seq[string] = @[]
+  for tok in cleaned.splitWhitespace():
+    if tok.len > 0:
+      words.add(tok)
+  if words.len < 2:
+    return (0.0, false, "too-short")
 
-proc dispatchIncrementalUtterance(c: GeminiLiveClient, fullText: string, wordCount: int, isFirst, isPivot: bool) =
+  let low = " " & words.join(" ") & " "
+
+  const ActionVerbs = [
+    "open", "launch", "start", "run", "click", "tap", "press", "hit",
+    "type", "write", "search", "scroll", "move", "drag", "close", "switch",
+    "navigate", "copy", "paste", "select", "minimize", "maximize",
+    "highlight", "circle", "arrow", "annotate", "draw", "box", "clear", "mark"
+  ]
+  const MultiWordActions = [
+    " double click ", " right click ", " go to ", " show me where ", " point to ", " point at ", " zoom in ", " zoom out "
+  ]
+  const FillerWords = [
+    "the", "a", "an", "to", "on", "in", "at", "for", "of", "please", "can", "could",
+    "you", "me", "my", "this", "that", "it", "now", "just", "hey", "hi", "hello",
+    "spacefall", "space", "um", "uh", "like", "maybe", "would"
+  ]
+  const ConcreteHints = [
+    "up", "down", "left", "right", "enter", "tab", "escape", "backspace", "ctrl", "alt",
+    "button", "menu", "window", "screen", "tab", "link", "bar", "icon", "file", "folder",
+    "notepad", "calculator", "calc", "chrome", "edge", "browser", "terminal", "powershell",
+    "cmd", "code", "vscode", "settings", "explorer", "spotify", "discord", "slack",
+    "youtube", "google", "github", "gmail", "annotations", "here", "there"
+  ]
+
+  var verbIdx = -1
+  var matchedVerb = ""
+  for i, w in words:
+    if w in ActionVerbs:
+      verbIdx = i
+      matchedVerb = w
+      break
+  if verbIdx < 0:
+    for mw in MultiWordActions:
+      if low.contains(mw):
+        verbIdx = 0
+        matchedVerb = mw.strip()
+        break
+
+  var isPivot = alreadyDispatched and hasCourseCorrection(latestChunk)
+  if verbIdx < 0 and not isPivot:
+    return (0.0, false, "conversational")
+
+  var score = 0.0
+  if verbIdx >= 0:
+    score += 0.42
+
+  # Count meaningful non-filler target words AFTER the action verb
+  var targetWords = 0
+  var hasConcreteTarget = false
+  if verbIdx >= 0:
+    for i in (verbIdx + 1) ..< words.len:
+      let w = words[i]
+      if w in ConcreteHints or w.contains(".") or w.contains("http") or w.contains("+"):
+        hasConcreteTarget = true
+      if w notin FillerWords and w.len >= 2:
+        inc targetWords
+
+  if hasConcreteTarget or targetWords >= 1:
+    score += 0.30
+  if targetWords >= 2:
+    score += 0.12
+  if targetWords >= 4:
+    score += 0.08
+  if matchedVerb in ["highlight", "circle", "arrow", "annotate", "draw", "box", "clear", "mark"]:
+    score += 0.08
+
+  # Penalize purely social/question phrases unless a strong concrete action target is present
+  for q in [" what do i ", " can i call ", " who are you ", " how are you ", " what is your ", " what should i call "]:
+    if low.contains(q) and not hasConcreteTarget:
+      score -= 0.50
+      break
+
+  if isPivot:
+    score = max(score + 0.22, ActionValueThreshold + 0.25)
+
+  score = clamp(score, 0.0, 1.0)
+  let reason =
+    if isPivot: "pivot:" & matchedVerb
+    elif matchedVerb.len > 0: "action:" & matchedVerb
+    else: "none"
+  return (score, isPivot, reason)
+
+proc dispatchIncrementalUtterance(c: GeminiLiveClient, fullText: string, wordCount: int, isFirst, isPivot: bool, score: float64) =
   if not c.running.load() or not c.setupReady.load() or fullText.len == 0:
     return
   if c.visionOn.load():
     c.sendScreenFrame()
-  c.audioOut.flush()
+  if isPivot:
+    c.audioOut.flush()
   c.touchActivity()
   c.silentActionTurn.store(true) # Strictly suppress ALL spoken audio/thought output for this early-action turn!
   c.turnInFlight.store(true)
   let tag =
     if isPivot:
-      "[Silent early tool PIVOT @ " & $wordCount & " words]"
+      "[Silent early tool PIVOT @ " & $wordCount & " words, value=" & formatFloat(score, ffDecimal, 2) & "]"
     elif isFirst:
-      "[Silent early tool CHECK @ " & $wordCount & " words]"
+      "[Silent early tool CHECK @ " & $wordCount & " words, value=" & formatFloat(score, ffDecimal, 2) & "]"
     else:
-      "[Silent early tool +1s update @ " & $wordCount & " words]"
+      "[Silent early tool +1s update @ " & $wordCount & " words, value=" & formatFloat(score, ffDecimal, 2) & "]"
   let prompt = tag & " Cumulative user speech from word 1: \"" & fullText & "\" — " &
-    "User is still speaking. Tool calls ONLY. Produce ZERO spoken commentary and NEVER narrate thoughts or say no action is needed."
+    "User is still speaking. Tool calls ONLY if valuable right now. Produce ZERO spoken commentary and NEVER narrate thoughts or say no action is needed."
   let msg = %*{
     "clientContent": {
       "turns": [
@@ -572,18 +686,22 @@ proc onInputTranscriptChunk(c: GeminiLiveClient, chunk: string) =
     return
   let now = nowMs()
   c.lastUserSpeechMs.store(now)
-  c.audioOut.flush() # Never talk over the user while they are speaking
+  # If Gemini is mid-response, finish <=6 words at dynamically ramping speed up to 2x instead of cutting mid-word
+  c.triggerInterruptTail()
+
   var shouldDispatch = false
   var isFirst = false
   var isPivot = false
   var fullSnap = ""
   var wc = 0
+  var scoreSnap = 0.0
 
   withLock(c.utterLock):
     # Start fresh utterance if previous utterance finished >2.2s ago
     if c.curUtterance.len > 0 and (now - c.lastWordMs) > 2200 and not c.turnInFlight.load():
       c.curUtterance = ""
       c.lastDispatchedWords = 0
+      c.lastActionValueScore = 0.0
       c.utteranceDispatched = false
     if c.curUtterance.len == 0:
       c.curUtterance = clean
@@ -594,51 +712,66 @@ proc onInputTranscriptChunk(c: GeminiLiveClient, chunk: string) =
     fullSnap = c.curUtterance
 
     if c.earlyActionOn.load() and wc >= 2:
-      if not c.utteranceDispatched and hasActionIntent(fullSnap):
-        # First 2-3 actionable words detected: act immediately & silently!
+      let (valScore, pivotHit, _) = computeActionValueScore(fullSnap, clean, c.utteranceDispatched)
+      if not c.utteranceDispatched and valScore >= ActionValueThreshold:
+        # Meaningful high-value action detected on first few words: act immediately & silently!
         c.utteranceDispatched = true
         c.lastEarlyDispatchMs = now
         c.lastDispatchedWords = wc
+        c.lastActionValueScore = valScore
         shouldDispatch = true
         isFirst = true
-      elif c.utteranceDispatched and hasCourseCorrection(clean) and wc > c.lastDispatchedWords:
+        scoreSnap = valScore
+      elif c.utteranceDispatched and pivotHit and wc > c.lastDispatchedWords:
         # User changed direction mid-sentence: pivot immediately with full start-to-now context!
         c.lastEarlyDispatchMs = now
         c.lastDispatchedWords = wc
+        c.lastActionValueScore = max(c.lastActionValueScore, valScore)
         shouldDispatch = true
         isPivot = true
-      elif c.utteranceDispatched and wc > c.lastDispatchedWords and (now - c.lastEarlyDispatchMs) >= 1000:
-        # Gradual 1-second incremental update with full words from start
+        scoreSnap = valScore
+      elif c.utteranceDispatched and wc > c.lastDispatchedWords and (now - c.lastEarlyDispatchMs) >= 1000 and
+           valScore >= ActionValueThreshold and valScore > c.lastActionValueScore + 0.05:
+        # Gradual 1-second incremental update ONLY when value score exceeds previous score!
         c.lastEarlyDispatchMs = now
         c.lastDispatchedWords = wc
+        c.lastActionValueScore = valScore
         shouldDispatch = true
+        scoreSnap = valScore
 
   if shouldDispatch:
-    c.dispatchIncrementalUtterance(fullSnap, wc, isFirst, isPivot)
+    c.dispatchIncrementalUtterance(fullSnap, wc, isFirst, isPivot, scoreSnap)
 
 proc maybeDispatchScheduledIncremental(c: GeminiLiveClient) =
-  ## Fires gradual ~1-second incremental context updates while the user is still speaking.
+  ## Fires gradual ~1-second incremental context updates while the user is still speaking,
+  ## only when the updated utterance's action value score exceeds the previous score & threshold.
   if not c.earlyActionOn.load() or not c.running.load() or not c.setupReady.load():
     return
   let now = nowMs()
   var shouldDispatch = false
   var fullSnap = ""
   var wc = 0
+  var scoreSnap = 0.0
   withLock(c.utterLock):
     if c.curUtterance.len > 0 and c.utteranceDispatched:
       wc = countWords(c.curUtterance)
       if wc > c.lastDispatchedWords and (now - c.lastEarlyDispatchMs) >= 1000:
-        c.lastEarlyDispatchMs = now
-        c.lastDispatchedWords = wc
-        fullSnap = c.curUtterance
-        shouldDispatch = true
+        let (valScore, _, _) = computeActionValueScore(c.curUtterance, "", true)
+        if valScore >= ActionValueThreshold and valScore > c.lastActionValueScore + 0.05:
+          c.lastEarlyDispatchMs = now
+          c.lastDispatchedWords = wc
+          c.lastActionValueScore = valScore
+          fullSnap = c.curUtterance
+          scoreSnap = valScore
+          shouldDispatch = true
       elif (now - c.lastWordMs) > 3500 and not c.turnInFlight.load():
         # Clear completed stale utterance buffer after 3.5s silence
         c.curUtterance = ""
         c.lastDispatchedWords = 0
+        c.lastActionValueScore = 0.0
         c.utteranceDispatched = false
   if shouldDispatch:
-    c.dispatchIncrementalUtterance(fullSnap, wc, isFirst = false, isPivot = false)
+    c.dispatchIncrementalUtterance(fullSnap, wc, isFirst = false, isPivot = false, score = scoreSnap)
 
 proc sendIdleCommentaryNudge*(c: GeminiLiveClient) =
   ## Nudges Gemini Live to speak about what it sees on the watched screen while idle.
@@ -647,6 +780,10 @@ proc sendIdleCommentaryNudge*(c: GeminiLiveClient) =
   c.sendScreenFrame()
   c.touchActivity()
   c.silentActionTurn.store(false)
+  c.interruptTailActive.store(false)
+  c.interruptTailDone.store(false)
+  c.interruptTailWords.store(0)
+  c.interruptTailSpeedMilli.store(1000)
   c.turnInFlight.store(true)
   let msg = %*{
     "clientContent": {
@@ -709,15 +846,28 @@ proc handleServerMessage(c: GeminiLiveClient, rawJson: string) =
   if node.hasKey("serverContent"):
     let sc = node["serverContent"]
     c.touchActivity()
-    let suppressSpeech = c.silentActionTurn.load() or c.isUserTalking()
+    let isSilentAction = c.silentActionTurn.load()
+    var inTail = c.interruptTailActive.load() and not c.interruptTailDone.load()
+    if inTail and (nowMs() - c.interruptTailStartMs.load()) > 1100'i64:
+      c.interruptTailDone.store(true)
+      inTail = false
+    let suppressSpeech = isSilentAction or (c.isUserTalking() and not inTail)
+
     if sc.hasKey("interrupted") and sc["interrupted"].getBool(false):
-      c.audioOut.flush()
+      # Let any already-queued accelerated 2x tail (<=6 words) finish cleanly; stop accepting more chunks from old turn
+      if not c.interruptTailActive.load():
+        discard c.audioOut.accelerateTailOnInterrupt(maxSourceMs = 1200, startSpeed = 1.4, endSpeed = 2.0)
+      c.interruptTailDone.store(true)
       c.turnInFlight.store(false)
       c.silentActionTurn.store(false)
       c.commitCurrentTurnUsage()
     if sc.hasKey("turnComplete") and sc["turnComplete"].getBool(false):
       c.turnInFlight.store(false)
       c.silentActionTurn.store(false)
+      c.interruptTailActive.store(false)
+      c.interruptTailDone.store(false)
+      c.interruptTailWords.store(0)
+      c.interruptTailSpeedMilli.store(1000)
       turnDone = true
     if sc.hasKey("usageMetadata"):
       c.recordUsageMetadata(sc["usageMetadata"], turnDone)
@@ -732,6 +882,16 @@ proc handleServerMessage(c: GeminiLiveClient, rawJson: string) =
       let txt = sc["outputTranscription"]{"text"}.getStr("").strip()
       if txt.len > 0 and not suppressSpeech:
         c.emitLog(lkGemini, txt)
+        if inTail:
+          let addedWords = int32(countWords(txt))
+          let totalTailWords = c.interruptTailWords.load() + addedWords
+          c.interruptTailWords.store(totalTailWords)
+          # Dynamically ramp speed toward 2.0x as tail words arrive; stop at comma/punctuation or <=6 words max
+          let nextSpd = min(2000'i32, c.interruptTailSpeedMilli.load() + 180'i32)
+          c.interruptTailSpeedMilli.store(nextSpd)
+          if totalTailWords >= MaxInterruptTailWords or
+             txt.contains(",") or txt.contains(".") or txt.contains("?") or txt.contains("!"):
+            c.interruptTailDone.store(true)
 
     if sc.hasKey("modelTurn") and sc["modelTurn"].hasKey("parts"):
       for part in sc["modelTurn"]["parts"]:
@@ -743,10 +903,17 @@ proc handleServerMessage(c: GeminiLiveClient, rawJson: string) =
           let mime = idata{"mimeType"}.getStr("")
           let b64 = idata{"data"}.getStr("")
           if b64.len > 0 and mime.startsWith("audio/pcm"):
-            if not suppressSpeech:
+            let tailAllowed = c.interruptTailActive.load() and not c.interruptTailDone.load()
+            if not isSilentAction and ((not c.isUserTalking()) or tailAllowed):
               try:
                 let pcm = decode(b64)
-                c.audioOut.writePcm(pcm)
+                if tailAllowed:
+                  let spdMilli = c.interruptTailSpeedMilli.load()
+                  let curSpd = clamp(float64(spdMilli) / 1000.0, 1.35, 2.0)
+                  c.interruptTailSpeedMilli.store(min(2000'i32, spdMilli + 140'i32))
+                  c.audioOut.writePcm(pcm, curSpd)
+                else:
+                  c.audioOut.writePcm(pcm, 1.0)
               except CatchableError:
                 discard
         elif part.hasKey("text"):
@@ -904,9 +1071,8 @@ proc micThreadProc(c: GeminiLiveClient) {.thread.} =
       let now = nowMs()
       c.touchActivity()
       c.lastUserSpeechMs.store(now)
-      # User is talking: immediately silence any ongoing Gemini speech without interrupting tool execution
-      if c.audioOut.isPlaying():
-        c.audioOut.flush()
+      # User started speaking during Gemini reply: accelerate final <=6 words up to 2x speed
+      c.triggerInterruptTail()
     let b64 = encode(pcm)
     let payload = %*{
       "realtimeInput": {

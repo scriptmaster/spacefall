@@ -266,26 +266,173 @@ proc reclaimFinishedLocked(o: AudioOutput) =
   if not anyActive:
     o.level.store(0)
 
-proc writePcm*(o: AudioOutput, pcm: string) =
-  if pcm.len == 0:
+proc timeScalePcm16Dynamic*(pcm: string, startSpeed, endSpeed: float64, fadeOutTail = false): string =
+  ## Pitch-preserving WSOLA (Waveform Similarity Overlap-Add) dynamic time-stretcher
+  ## for 24 kHz mono 16-bit PCM. Smoothly ramps playback speed from startSpeed to endSpeed
+  ## (e.g., 1.35x -> 2.0x) without chipmunk pitch distortion.
+  let nIn = pcm.len div 2
+  if nIn < 1200 or (startSpeed <= 1.03 and endSpeed <= 1.03):
+    return pcm
+
+  let sp0 = clamp(startSpeed, 1.0, 2.5)
+  let sp1 = clamp(endSpeed, 1.0, 2.5)
+  let src = cast[ptr UncheckedArray[int16]](unsafeAddr pcm[0])
+
+  const
+    WinLen = 600       # 25 ms window at 24 kHz
+    SynHop = 300       # 12.5 ms 50% Hann overlap
+    SearchRad = 96     # +/- 4 ms correlation search radius
+    CorrLen = 180      # 7.5 ms similarity match region
+
+  var hann: array[WinLen, float32]
+  for k in 0 ..< WinLen:
+    hann[k] = float32(0.5 * (1.0 - cos(2.0 * PI * float64(k) / float64(WinLen))))
+
+  let avgSpd = max(1.0, (sp0 + sp1) * 0.5)
+  let estOut = int(float64(nIn) / avgSpd) + WinLen * 2
+  var acc = newSeq[float32](estOut)
+  var wsum = newSeq[float32](estOut)
+
+  var inPos: float64 = 0.0
+  var outPos: int = 0
+  var lastBestIn: int = 0
+  var firstGrain = true
+
+  while int(inPos) + WinLen <= nIn:
+    let progress = clamp(inPos / float64(max(1, nIn - WinLen)), 0.0, 1.0)
+    let curSpd = sp0 + (sp1 - sp0) * progress
+    var bestPos = int(inPos)
+
+    if not firstGrain:
+      let naturalRef = lastBestIn + SynHop
+      if naturalRef + CorrLen < nIn:
+        let lo = max(0, bestPos - SearchRad)
+        let hi = min(nIn - WinLen, bestPos + SearchRad)
+        var bestScore = -1.0e30
+        var cand = lo
+        while cand <= hi:
+          var dot = 0.0
+          var normA = 1.0
+          var normB = 1.0
+          var j = 0
+          while j < CorrLen:
+            let a = float64(src[naturalRef + j])
+            let b = float64(src[cand + j])
+            dot += a * b
+            normA += a * a
+            normB += b * b
+            j += 3
+          let score = dot / sqrt(normA * normB)
+          if score > bestScore:
+            bestScore = score
+            bestPos = cand
+          cand += 4
+
+    firstGrain = false
+    lastBestIn = bestPos
+
+    if outPos + WinLen > acc.len:
+      let newCap = max(acc.len * 2, outPos + WinLen + 1024)
+      acc.setLen(newCap)
+      wsum.setLen(newCap)
+
+    for k in 0 ..< WinLen:
+      let w = hann[k]
+      acc[outPos + k] += float32(src[bestPos + k]) * w
+      wsum[outPos + k] += w
+
+    outPos += SynHop
+    inPos += float64(SynHop) * curSpd
+
+  let totalOut = min(acc.len, outPos + SynHop)
+  if totalOut <= 0:
+    return ""
+
+  result = newString(totalOut * 2)
+  let dst = cast[ptr UncheckedArray[int16]](addr result[0])
+  let fadeSamples = if fadeOutTail: min(288, totalOut div 4) else: 0 # 12 ms smooth end fade
+  for i in 0 ..< totalOut:
+    var v = if wsum[i] > 0.001'f32: acc[i] / wsum[i] else: acc[i]
+    if fadeSamples > 0 and i >= totalOut - fadeSamples:
+      let t = float32(totalOut - i) / float32(fadeSamples)
+      v *= t
+    let clamped = int32(clamp(v, -32767.0'f32, 32767.0'f32))
+    dst[i] = int16(clamped)
+
+proc writePcmLocked(o: AudioOutput, pcm: string) =
+  if pcm.len < 2 or not o.opened or o.hWaveOut == nil:
+    return
+  let blk = OutBlock()
+  blk.data = newSeq[byte](pcm.len)
+  copyMem(addr blk.data[0], unsafeAddr pcm[0], pcm.len)
+  zeroMem(addr blk.hdr, sizeof(WAVEHDR))
+  blk.hdr.lpData = addr blk.data[0]
+  blk.hdr.dwBufferLength = DWORD(blk.data.len)
+
+  let lvl = computeRmsLevel(addr blk.data[0], blk.data.len)
+  o.level.store(int32(lvl * 1000.0'f32))
+
+  if waveOutPrepareHeader(o.hWaveOut, addr blk.hdr, UINT(sizeof(WAVEHDR))) == MMSYSERR_NOERROR:
+    if waveOutWrite(o.hWaveOut, addr blk.hdr, UINT(sizeof(WAVEHDR))) == MMSYSERR_NOERROR:
+      o.activeBlocks.add(blk)
+
+proc writePcm*(o: AudioOutput, pcm: string, speed: float64 = 1.0) =
+  if pcm.len < 2:
+    return
+  let outPcm =
+    if speed > 1.05:
+      timeScalePcm16Dynamic(pcm, speed, min(2.15, speed + 0.15), fadeOutTail = false)
+    else:
+      pcm
+  if outPcm.len < 2:
     return
   withLock(o.lock):
     if not o.opened or o.hWaveOut == nil:
       return
     o.reclaimFinishedLocked()
-    let blk = OutBlock()
-    blk.data = newSeq[byte](pcm.len)
-    copyMem(addr blk.data[0], unsafeAddr pcm[0], pcm.len)
-    zeroMem(addr blk.hdr, sizeof(WAVEHDR))
-    blk.hdr.lpData = addr blk.data[0]
-    blk.hdr.dwBufferLength = DWORD(blk.data.len)
+    o.writePcmLocked(outPcm)
 
-    let lvl = computeRmsLevel(addr blk.data[0], blk.data.len)
-    o.level.store(int32(lvl * 1000.0'f32))
+proc accelerateTailOnInterrupt*(o: AudioOutput, maxSourceMs = 1350, startSpeed = 1.35, endSpeed = 2.0): bool =
+  ## On user interruption, takes any unplayed queued speech tail (clamped to <= maxSourceMs,
+  ## ~<=6 words), dynamically speeds it up (startSpeed -> endSpeed, e.g. 1.35x -> 2.0x)
+  ## with pitch preservation so the final value words finish crisply instead of cutting mid-word.
+  withLock(o.lock):
+    if not o.opened or o.hWaveOut == nil:
+      return false
+    o.reclaimFinishedLocked()
+    if o.activeBlocks.len == 0:
+      return false
 
-    if waveOutPrepareHeader(o.hWaveOut, addr blk.hdr, UINT(sizeof(WAVEHDR))) == MMSYSERR_NOERROR:
-      if waveOutWrite(o.hWaveOut, addr blk.hdr, UINT(sizeof(WAVEHDR))) == MMSYSERR_NOERROR:
-        o.activeBlocks.add(blk)
+    let maxBytes = (maxSourceMs * int(OutSampleRate) div 1000) * 2
+    var tail = newStringOfCap(min(maxBytes, 65536))
+    for idx, blk in o.activeBlocks:
+      if (blk.hdr.dwFlags and WHDR_DONE) != 0 or blk.data.len < 2:
+        continue
+      # For the currently playing first block, take its trailing half so we don't replay what was heard
+      let startOff = if idx == 0: (blk.data.len div 2) and (not 1) else: 0
+      let avail = blk.data.len - startOff
+      if avail <= 2:
+        continue
+      let take = min(avail, maxBytes - tail.len) and (not 1)
+      if take > 0:
+        let oldLen = tail.len
+        tail.setLen(oldLen + take)
+        copyMem(addr tail[oldLen], addr blk.data[startOff], take)
+      if tail.len >= maxBytes:
+        break
+
+    discard waveOutReset(o.hWaveOut)
+    for blk in o.activeBlocks:
+      discard waveOutUnprepareHeader(o.hWaveOut, addr blk.hdr, UINT(sizeof(WAVEHDR)))
+    o.activeBlocks.setLen(0)
+    o.level.store(0)
+
+    if tail.len >= 4800: # >= 100 ms of unplayed tail worth finishing briskly
+      let fastTail = timeScalePcm16Dynamic(tail, startSpeed, endSpeed, fadeOutTail = true)
+      if fastTail.len >= 2:
+        o.writePcmLocked(fastTail)
+        return true
+    return false
 
 proc flush*(o: AudioOutput) =
   ## Immediately stops and clears queued speaker audio (barge-in / Esc).

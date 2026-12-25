@@ -1,6 +1,6 @@
 ## Minimal single-bar chromeless Spacefall HUD (Icon + Textbox + Mic) with custom GDI+
 ## rounded tabbed drawer: ( Activity ) ( Settings ) — 100% pure Nim + Native Win32 API.
-import std/[locks, math, strutils, atomics, times]
+import std/[locks, math, strutils, atomics, times, os]
 import winapi, config, gcloud_auth, screen_capture, audio, gemini_live, annotations
 
 const
@@ -2042,7 +2042,9 @@ proc runSpacefallUi*() =
   app.cfg = loadConfig()
   app.auth.gcloudBin = findGCloudBin()
   app.alwaysOnTop = app.cfg.alwaysOnTop
-  app.drawerOpen = app.cfg.drawerOpen
+  # Always start collapsed as the minimal single-bar HUD by default
+  # (only auto-expand on first-run onboarding or when SPACEFALL_OPEN_DRAWER=1 is set).
+  app.drawerOpen = (getEnv("SPACEFALL_OPEN_DRAWER", "") == "1")
   app.showUsageBadge = app.cfg.showUsageBesideMic
 
   app.monitors = enumerateMonitors()

@@ -612,7 +612,7 @@
         </div>
 
         <div class="hero-shot">
-          <img src="./assets/shot-01-hud-minimal.png" alt="Spacefall minimal chromeless single-bar HUD floating on Monitor 2" />
+          <img src="./assets/shot-01-hud-minimal.png?v=0.3.1" alt="Spacefall minimal chromeless single-bar HUD floating on Monitor 2" />
         </div>
       </div>
     </section>
@@ -626,8 +626,8 @@
           <p>Captured directly on a dual-monitor Windows 11 workstation — chromeless HUD, clockwise red marching-ants monitor switch, live Skydive desktop annotations, condensed currency badges, custom GDI+ tabbed drawer, and native installer.</p>
         </div>
         <div class="demo-shell">
-          <video id="demoVideo" controls autoplay muted loop playsinline poster="./assets/shot-09-annotations.png">
-            <source src="./assets/demo.mp4" type="video/mp4" />
+          <video id="demoVideo" controls autoplay muted loop playsinline poster="./assets/shot-09-annotations.png?v=0.3.1">
+            <source src="./assets/demo.mp4?v=0.3.1" type="video/mp4" />
           </video>
           <div class="chapter-bar">
             <button class="chap-btn active" data-time="0">1. Minimal Bar</button>
@@ -663,9 +663,9 @@
 
           <div class="card">
             <div class="card-icon violet">&#9889;</div>
-            <h3>Silent-While-Talking &amp; Early Actions</h3>
-            <p>Never speaks over you while you're still talking — stays completely silent during active speech while immediately executing safe desktop actions and annotations on your first 2–3 words with 1-second incremental context updates.</p>
-            <div class="tag-row"><span class="mini-tag">Silent Speech Gate</span><span class="mini-tag">2–3 Words / 1s</span><span class="mini-tag">Mid-Sentence Pivot</span></div>
+            <h3>Value-Scored Early Actions &amp; 2x Interruption Tail</h3>
+            <p>Scores partial speech before acting so conversational talk never triggers fake tool calls — only high-value actions exceeding threshold/prior score run silently mid-speech. On interruption, finishes up to 6 remaining words (or next comma) at pitch-preserving WSOLA speed ramping up to 2&times;.</p>
+            <div class="tag-row"><span class="mini-tag">Value Score Gate</span><span class="mini-tag">WSOLA 2&times; Tail</span><span class="mini-tag">&le;6 Words</span></div>
           </div>
 
           <div class="card">
@@ -705,9 +705,9 @@
 
           <div class="card">
             <div class="card-icon cyan">&#128274;</div>
-            <h3>Google OAuth Onboarding &amp; API Key Mode</h3>
-            <p>Native dark Win32 setup dialog auto-opens only on first run when no billing account is configured. Supports browser Google Sign-In callback, Organizations, Billing Accounts, Projects, API keys, and editable setup commands.</p>
-            <div class="tag-row"><span class="mini-tag">Vertex AI OAuth</span><span class="mini-tag">API Key</span><span class="mini-tag">One-Click Setup</span></div>
+            <h3>Custom GDI+ ( Settings ) Tab &amp; Google OAuth</h3>
+            <p>Starts collapsed by default as a single minimal bar; double-click the orb to open the custom rounded <code>( Activity )</code> / <code>( Settings )</code> drawer with Google Sign-In, Organization, Billing Account, Project, Region, Mic picker, API key mode, and inline setup command runner.</p>
+            <div class="tag-row"><span class="mini-tag">Collapsed Default</span><span class="mini-tag">GDI+ Rounded</span><span class="mini-tag">Vertex AI / Key</span></div>
           </div>
 
           <div class="card">
@@ -730,16 +730,16 @@
         </div>
 
         <div class="gallery-grid">
-          <div class="shot-card" data-caption="Minimal single-bar chromeless HUD (560×54 px) docked cleanly on Monitor 2 showing the full hardware monitor name LEN67DD (L24-4C).">
-            <div class="shot-img-wrap"><img src="./assets/shot-01-hud-minimal.png" alt="Minimal chromeless single-bar HUD" loading="lazy" /></div>
+          <div class="shot-card" data-caption="Minimal single-bar chromeless HUD (560×54 px) collapsed by default on Monitor 2 showing the full hardware monitor name LEN67DD (L24-4C).">
+            <div class="shot-img-wrap"><img src="./assets/shot-01-hud-minimal.png?v=0.3.1" alt="Minimal chromeless single-bar HUD" loading="lazy" /></div>
             <div class="shot-meta">
               <h4>1. Minimal Chromeless Single-Bar HUD</h4>
-              <p>Just three elements: Spacefall orbital icon, seamless borderless textbox, and glowing mic button.</p>
+              <p>Collapsed by default: Spacefall orbital icon, seamless borderless textbox, and glowing mic button.</p>
             </div>
           </div>
 
           <div class="shot-card" data-caption="Switching monitors (Ctrl+Alt+M or right-click) updates the title/cue to Watching AUOED8F (1920x1080) and animates a 3-second click-through red marching-ants border.">
-            <div class="shot-img-wrap"><img src="./assets/shot-04-marching-ants.png" alt="Red marching-ants border during monitor switch" loading="lazy" /></div>
+            <div class="shot-img-wrap"><img src="./assets/shot-04-marching-ants.png?v=0.3.1" alt="Red marching-ants border during monitor switch" loading="lazy" /></div>
             <div class="shot-meta">
               <h4>2. Red Marching-Ants Monitor Highlight</h4>
               <p>3-second clockwise animated red border around the newly targeted monitor with updated EDID name.</p>
@@ -747,7 +747,7 @@
           </div>
 
           <div class="shot-card" data-caption="Spacefall v0.3.0 draws live Skydive-style glowing boxes, cyan arrows, amber focus rings, and floating callout pills directly over your desktop using click-through per-pixel alpha GDI+ rendering.">
-            <div class="shot-img-wrap"><img src="./assets/shot-09-annotations.png" alt="Live Skydive-style desktop annotations overlay" loading="lazy" /></div>
+            <div class="shot-img-wrap"><img src="./assets/shot-09-annotations.png?v=0.3.1" alt="Live Skydive-style desktop annotations overlay" loading="lazy" /></div>
             <div class="shot-meta">
               <h4>3. Live Skydive Desktop Annotations (v0.3.0)</h4>
               <p>Click-through per-pixel alpha boxes, arrows, focus rings, and floating callout pills drawn right on your desktop.</p>
@@ -755,7 +755,7 @@
           </div>
 
           <div class="shot-card" data-caption="Condensed Impact stacked 2-currency badge (₹0.00 / $0.000 / 0t) with 1px horizontal padding and 0px vertical margin right beside the mic.">
-            <div class="shot-img-wrap"><img src="./assets/shot-02-badge-2cur.png" alt="2-currency condensed stacked badge beside mic" loading="lazy" /></div>
+            <div class="shot-img-wrap"><img src="./assets/shot-02-badge-2cur.png?v=0.3.1" alt="2-currency condensed stacked badge beside mic" loading="lazy" /></div>
             <div class="shot-meta">
               <h4>4. Stacked 2-Currency + Tokens Badge</h4>
               <p>Two active currencies (INR + USD) stacked over tokens in condensed Impact typography.</p>
@@ -763,7 +763,7 @@
           </div>
 
           <div class="shot-card" data-caption="Condensed 1-currency mode (₹0.00 over 0t) filling the full 54px bar height with zero vertical margin.">
-            <div class="shot-img-wrap"><img src="./assets/shot-03-badge-1cur.png" alt="1-currency condensed stacked badge" loading="lazy" /></div>
+            <div class="shot-img-wrap"><img src="./assets/shot-03-badge-1cur.png?v=0.3.1" alt="1-currency condensed stacked badge" loading="lazy" /></div>
             <div class="shot-meta">
               <h4>5. Stacked 1-Currency + Tokens Badge</h4>
               <p>Toggle any 1 currency from Recent or Other currencies for taller single-currency readability.</p>
@@ -771,7 +771,7 @@
           </div>
 
           <div class="shot-card" data-caption="0-currency mode displaying bold tall tokens (0t) beside the mic while keeping maximum textbox width.">
-            <div class="shot-img-wrap"><img src="./assets/shot-08-badge-0cur.png" alt="0-currency tokens-only badge" loading="lazy" /></div>
+            <div class="shot-img-wrap"><img src="./assets/shot-08-badge-0cur.png?v=0.3.1" alt="0-currency tokens-only badge" loading="lazy" /></div>
             <div class="shot-meta">
               <h4>6. Tokens-Only Mode (0 Currencies)</h4>
               <p>Uncheck both currencies to show bold tall token counts with minimal horizontal footprint.</p>
@@ -779,7 +779,7 @@
           </div>
 
           <div class="shot-card" data-caption="Double-clicking the Spacefall emblem expands the custom GDI+ rounded Activity drawer with pill quick-controls, circle buttons, and live transcript feed.">
-            <div class="shot-img-wrap"><img src="./assets/shot-05-drawer-open.png" alt="Expanded custom GDI+ Activity tab drawer" loading="lazy" /></div>
+            <div class="shot-img-wrap"><img src="./assets/shot-05-drawer-open.png?v=0.3.1" alt="Expanded custom GDI+ Activity tab drawer" loading="lazy" /></div>
             <div class="shot-meta">
               <h4>7. Custom GDI+ ( Activity ) Tab Drawer</h4>
               <p>Full rounded pill toggles, circle icon buttons, and scrollable dark-glass transcript feed.</p>
@@ -787,15 +787,15 @@
           </div>
 
           <div class="shot-card" data-caption="Click the ( Settings ) pill tab right inside the drawer to sign in with Google, pick Organization, Billing Account, Project, Region, Microphone, or run setup commands — all custom GDI+ rounded cards.">
-            <div class="shot-img-wrap"><img src="./assets/shot-06-settings-dialog.png" alt="Custom GDI+ Settings tab inside drawer" loading="lazy" /></div>
+            <div class="shot-img-wrap"><img src="./assets/shot-06-settings-tab.png?v=0.3.1" alt="Custom GDI+ Settings tab inside drawer" loading="lazy" /></div>
             <div class="shot-meta">
               <h4>8. Custom GDI+ ( Settings ) Tab Inside Drawer</h4>
-              <p>Zero clunky Windows gray boxes — full rounded selector cards, pill switches, and inline command runner.</p>
+              <p>Full rounded selector cards, pill auth switch, inline gcloud command runner, and Save &amp; Apply pill.</p>
             </div>
           </div>
 
           <div class="shot-card" data-caption="Standalone pure-Nim native Windows Installer v0.3.0 with embedded spacefall.exe, COM shortcuts, and Add/Remove Programs uninstaller.">
-            <div class="shot-img-wrap"><img src="./assets/shot-07-installer.png" alt="Pure-Nim native Windows Installer v0.3.0" loading="lazy" /></div>
+            <div class="shot-img-wrap"><img src="./assets/shot-07-installer.png?v=0.3.1" alt="Pure-Nim native Windows Installer v0.3.0" loading="lazy" /></div>
             <div class="shot-meta">
               <h4>9. Pure-Nim Native Windows Installer (v0.3.0)</h4>
               <p>Zero third-party installer frameworks — single-file setup with Start Menu/Desktop shortcuts and silent <code>/S</code> mode.</p>
