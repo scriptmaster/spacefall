@@ -284,6 +284,34 @@ proc extractFallbackJsonToolCalls(text: string): seq[LocalToolCall] =
       discard
     i = closeB + 1
 
+proc isPrematureSuccessClaim*(text: string): bool =
+  ## Detects claims that an action already succeeded ("Played e4", "Clicked...", "Done", etc.)
+  ## so Spacefall NEVER claims success before actually trying AND visually verifying on screen.
+  let low = text.strip().toLowerAscii()
+  if low.len == 0: return false
+  for kw in ["played ", "i played", "i have played", "moved ", "i moved", "i have moved",
+             "clicked ", "i clicked", "i have clicked", "dragged ", "i dragged",
+             "typed ", "i typed", "opened ", "i opened", "initiated ", "started ",
+             "done.", "completed", "successfully "]:
+    if low.contains(kw):
+      return true
+  false
+
+proc formatVerifiedOutcome*(rawSay: string, triedAction: bool, verifiedSuccess: bool,
+                            summary: string, attempts: seq[string]): string =
+  ## Ensures Spacefall ONLY reports an action as completed AFTER trying AND verifying visual success.
+  let cleanSay = rawSay.strip()
+  if not triedAction:
+    if isPrematureSuccessClaim(cleanSay):
+      return "[FAILED: NOT TRIED] No desktop action was executed — suppressed premature claim (\"" & cleanSay & "\")."
+    return cleanSay
+  if verifiedSuccess:
+    if cleanSay.len > 0:
+      return "[VERIFIED SUCCESS] " & summary & " — " & cleanSay
+    return "[VERIFIED SUCCESS] " & summary
+  let hist = if attempts.len > 0: attempts.join(" | ") else: summary
+  return "[FAILED after " & $max(1, attempts.len) & " try/tries] No verified screen change (" & hist & ")"
+
 proc callLocalVlmChat*(baseUrl, modelName, systemPrompt, userPrompt: string,
                        jpegBytes: seq[byte], maxTokens = 220): LocalVlmResult =
   ## Sends a multimodal chat completion request (JPEG screenshot + text prompt) with
@@ -305,13 +333,13 @@ proc callLocalVlmChat*(baseUrl, modelName, systemPrompt, userPrompt: string,
 
   let jsonSysPrompt = systemPrompt &
     "\n\nMANDATORY OUTPUT FORMAT: Respond with ONLY a single JSON object (no markdown, no extra text). Choose ONE tool:\n" &
-    "- Click: {\"tool\":\"click\",\"x\":605,\"y\":388,\"button\":\"left\",\"say\":\"Clicking 5+3\"}\n" &
-    "- Drag / Chess Move: {\"tool\":\"drag\",\"from_x\":500,\"from_y\":670,\"to_x\":500,\"to_y\":512,\"say\":\"Played e4\"}\n" &
-    "- Type text: {\"tool\":\"type_text\",\"text\":\"hello\",\"say\":\"Typed text\"}\n" &
-    "- Press key: {\"tool\":\"press_key\",\"keys\":\"enter\",\"say\":\"Pressed enter\"}\n" &
-    "- Annotate arrow: {\"tool\":\"annotate_arrow\",\"from_x\":500,\"from_y\":670,\"to_x\":500,\"to_y\":512,\"label\":\"Move\",\"color\":\"teal\",\"say\":\"Annotated\"}\n" &
+    "- Click: {\"tool\":\"click\",\"x\":605,\"y\":388,\"button\":\"left\",\"say\":\"Trying click on 5+3\"}\n" &
+    "- Drag / Chess Move: {\"tool\":\"drag\",\"from_x\":500,\"from_y\":670,\"to_x\":500,\"to_y\":512,\"say\":\"Trying e2 to e4\"}\n" &
+    "- Type text: {\"tool\":\"type_text\",\"text\":\"hello\",\"say\":\"Trying type text\"}\n" &
+    "- Press key: {\"tool\":\"press_key\",\"keys\":\"enter\",\"say\":\"Trying enter\"}\n" &
+    "- Annotate arrow: {\"tool\":\"annotate_arrow\",\"from_x\":500,\"from_y\":670,\"to_x\":500,\"to_y\":512,\"label\":\"Move\",\"color\":\"teal\",\"say\":\"Annotating\"}\n" &
     "- No action / reply only: {\"tool\":\"none\",\"say\":\"Your concise answer\"}\n" &
-    "Coordinates are numbers 0..1000 on the watched monitor."
+    "STRICT HONESTY RULE: In \"say\", NEVER claim 'Played ...' or 'Done' before the action is executed and verified — state what you are trying, or emit a real click/drag tool with numeric 0..1000 coordinates."
 
   let payload = %*{
     "model": if modelName.len > 0: modelName else: "local-vlm",

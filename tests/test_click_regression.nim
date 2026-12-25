@@ -11,7 +11,7 @@
 ## assert every coordinate stays strictly outside the primary monitor.
 
 import std/[os, osproc, strutils, math, json, times, locks, atomics]
-import winapi, config, gcloud_auth, screen_capture, automation, annotations, audio, gemini_live, ui
+import winapi, config, gcloud_auth, screen_capture, automation, annotations, audio, local_vlm, gemini_live, ui
 
 const
   WM_RBUTTONDOWN = 0x0204'u32
@@ -220,7 +220,18 @@ proc testDebugModeAndPlaceholder() =
   doAssert loaded.watchMonitor == "secondary" and loaded.watchMonitorName == "AUOED8F",
     "Watched monitor did not persist independently of HUD position"
 
-  echo "  PASS: Debug mode ROI, Goal placeholder, duplicate-click blocking & independent HUD/monitor INI verified."
+  # 10. Local VLM ($0) default & honest post-verification outcome enforcement
+  doAssert defaultConfig().backend == "local", "First-start/no-config default backend must be local ($0)"
+  doAssert isPrematureSuccessClaim("Played e4"), "Must detect premature 'Played e4' claim"
+  doAssert not isPrematureSuccessClaim("Inspecting the chessboard"), "Neutral observation must not be flagged"
+  let notTriedMsg = formatVerifiedOutcome("Played e4", triedAction = false, verifiedSuccess = false, "", @[])
+  doAssert notTriedMsg.contains("FAILED: NOT TRIED"), "Premature claim without trying must be suppressed!"
+  let failedMsg = formatVerifiedOutcome("Played e4", triedAction = true, verifiedSuccess = false, "drag(500,670->500,512)", @["try#1 [FAILED]"])
+  doAssert failedMsg.contains("FAILED after") and not failedMsg.contains("Played e4"), "Failed try must never claim 'Played e4'!"
+  let okMsg = formatVerifiedOutcome("Played e4", triedAction = true, verifiedSuccess = true, "drag(500,670->500,512)", @["try#1 [SUCCESS]"])
+  doAssert okMsg.contains("VERIFIED SUCCESS") and okMsg.contains("Played e4"), "Verified success must report success cleanly!"
+
+  echo "  PASS: Debug mode ROI, Goal placeholder, duplicate-click blocking, honest verification & Local VLM default verified."
 
 # ---- Suite B: Live Monitor 2 Win32 Click Grid & Real Chrome Tab Regression Tests ----
 

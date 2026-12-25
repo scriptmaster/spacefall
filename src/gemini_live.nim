@@ -277,6 +277,7 @@ proc buildSetupPayload(cfg: SpacefallConfig): JsonNode =
   let sysPrompt =
     "You are Spacefall, a fast real-time voice and Windows desktop agent running on the user's second monitor while watching their active monitor. " &
     "STRICT SPEECH OUTPUT RULE: ONLY speak aloud for (1) direct, concise user-facing answers/results after the user finishes speaking, or (2) natural screen reading and describing what is visible on the watched monitor. " &
+    "STRICT ACTION HONESTY RULE: NEVER say 'Played ...', 'Clicked ...', 'Moved ...', 'Typed ...', or 'Done' BEFORE actually calling the tool AND verifying `attempt_status == \"SUCCESS\"` (`roi_changed` or `screen_changed` is true)! If an attempt reports `FAILED` (`unverifiable_no_visual_change`), honestly adjust coordinates and retry until verified success. " &
     "NEVER speak internal thinking, planning, meta-commentary, or decision narration aloud — never say phrases like 'no action needed', 'no complex actions needed', 'waiting for the user to finish', 'evaluating the request', or 'I will stay silent'. Keep all internal reasoning completely unspoken. " &
     "You receive live screenshots of the watched monitor. All screen coordinates (x, y) use a normalized 0 to 1000 scale where (0, 0) is top-left and (1000, 1000) is bottom-right of the watched monitor. " &
     "PRECISION CLICKING: Aim directly at the visual center of the target element (for Chrome/browser tabs at the top of a maximized window, click the vertical center of the tab title around y=18..24, avoiding the top edge y<8 and the close 'x' button unless closing a tab). " &
@@ -751,6 +752,147 @@ proc recordCompletedStep(c: GeminiLiveClient, summary, curWinTitle: string) =
     c.lastActionCycleMs = nowMs()
     c.reevalCount = 0
 
+const
+  ClickAdjustOffsets*: array[4, tuple[dx, dy: float]] = [
+    (0.0, -9.0), (0.0, 9.0), (-11.0, 0.0), (11.0, 0.0)
+  ]
+
+proc executeVerifiedWithAutoAdjust*(c: GeminiLiveClient, fnName: string, fnArgs: JsonNode,
+                                    monRect: RECT, preFullHash: uint64,
+                                    fgBefore: tuple[ok: bool, fgHwnd: HWND, title: string],
+                                    dbgOn: bool): tuple[
+    summary: string, respObj: JsonNode, verified: bool, adjustment: string,
+    roiRect: RECT, hasLocalRoi: bool, roiChanged: bool, fullChanged: bool,
+    winChanged: bool, fullHashAfter: uint64,
+    fgAfter: tuple[ok: bool, fgHwnd: HWND, title: string]] =
+  ## Executes a mutating desktop tool call with before/after ROI & full-screen verification.
+  ## If a click or drag fails to produce any visual change on screen, automatically optimizes/adjusts:
+  ##   - drag failure -> tries click-to-move fallback (click source -> click dest) & +/-12 y-offset
+  ##   - click failure -> probes spiral offsets (0,-9), (0,+9), (-11,0), (+11,0) until verified change!
+  var roiRect = monRect
+  var hasLocalRoi = false
+  if fnName == "click":
+    let (px, py) = normToPixel(monRect, fnArgs{"x"}.getFloat(500.0), fnArgs{"y"}.getFloat(500.0))
+    roiRect = computeActionRoi(monRect, px, py, 240, 160)
+    hasLocalRoi = true
+  elif fnName == "drag":
+    let (px1, py1) = normToPixel(monRect, fnArgs{"from_x"}.getFloat(500.0), fnArgs{"from_y"}.getFloat(500.0))
+    let (px2, py2) = normToPixel(monRect, fnArgs{"to_x"}.getFloat(500.0), fnArgs{"to_y"}.getFloat(500.0))
+    let spanRoi = RECT(
+      left: min(px1, px2) - 90, top: min(py1, py2) - 90,
+      right: max(px1, px2) + 90, bottom: max(py1, py2) + 90
+    )
+    roiRect = clampRectToMonitor(spanRoi, monRect)
+    hasLocalRoi = true
+  elif fnName in ["type_text", "press_key"] and fgBefore.ok and fgBefore.fgHwnd != nil:
+    var wrc: RECT
+    if GetWindowRect(fgBefore.fgHwnd, addr wrc) != 0:
+      roiRect = clampRectToMonitor(wrc, monRect)
+      hasLocalRoi = (roiRect.width < monRect.width or roiRect.height < monRect.height)
+
+  let roiHashBefore = if hasLocalRoi: captureRectQuickHash(roiRect) else: preFullHash
+  let fullHashBefore = preFullHash
+
+  if c.annotMgr != nil:
+    if fnName == "click":
+      let nx = fnArgs{"x"}.getFloat(500.0)
+      let ny = fnArgs{"y"}.getFloat(500.0)
+      c.annotMgr.showVirtualCursor(nx, ny, "Spacefall", 2000)
+      if dbgOn:
+        c.annotMgr.addCircle(nx, ny, 20.0, "", "teal", 1200)
+    elif fnName == "drag":
+      let fx = fnArgs{"from_x"}.getFloat(500.0)
+      let fy = fnArgs{"from_y"}.getFloat(500.0)
+      let tx = fnArgs{"to_x"}.getFloat(500.0)
+      let ty = fnArgs{"to_y"}.getFloat(500.0)
+      c.annotMgr.addArrow(fx, fy, tx, ty, "", "teal", 2400)
+      c.annotMgr.showVirtualCursor(tx, ty, "Spacefall", 2200)
+
+  var needFrame: bool
+  (result.summary, result.respObj, needFrame) = executeToolCall(c.autoState, fnName, fnArgs)
+  discard needFrame
+
+  Sleep(115)
+  var roiHashAfter = captureRectQuickHash(roiRect)
+  var fullHashAfter = if hasLocalRoi: captureRectQuickHash(monRect) else: roiHashAfter
+  var fgAfter = c.autoState.isForegroundOnTargetMonitor()
+  var roiChanged = (roiHashBefore != 0'u64 and roiHashAfter != 0'u64 and roiHashBefore != roiHashAfter)
+  var fullChanged = (fullHashBefore != 0'u64 and fullHashAfter != 0'u64 and fullHashBefore != fullHashAfter)
+  var winChanged = (fgAfter.fgHwnd != fgBefore.fgHwnd or fgAfter.title != fgBefore.title)
+  var adjustment = ""
+
+  # Automatic Failure Recovery & Coordinate Optimization:
+  # If click or drag did NOT register visually on screen, automatically adjust and retry!
+  if not roiChanged and not fullChanged and not winChanged and not c.autoState.emergencyStopped.load():
+    if fnName == "drag":
+      let fx = fnArgs{"from_x"}.getFloat(500.0)
+      let fy = fnArgs{"from_y"}.getFloat(500.0)
+      let tx = fnArgs{"to_x"}.getFloat(500.0)
+      let ty = fnArgs{"to_y"}.getFloat(500.0)
+      # Adjustment 1: Click-to-move fallback (click source -> click destination)
+      let c2mAttempts = [
+        (0.0, 0.0, "click_to_move_fallback"),
+        (0.0, -12.0, "click_to_move_y-12"),
+        (0.0, 12.0, "click_to_move_y+12")
+      ]
+      for (dx, dy, tag) in c2mAttempts:
+        if c.autoState.emergencyStopped.load(): break
+        let nfx = clamp(fx + dx, 2.0, 998.0)
+        let nfy = clamp(fy + dy, 2.0, 998.0)
+        let ntx = clamp(tx + dx, 2.0, 998.0)
+        let nty = clamp(ty + dy, 2.0, 998.0)
+        if c.annotMgr != nil:
+          c.annotMgr.showVirtualCursor(nfx, nfy, "Adjusting...", 1400)
+        discard executeToolCall(c.autoState, "click", %*{"x": nfx, "y": nfy, "button": "left"})
+        Sleep(95)
+        if c.annotMgr != nil:
+          c.annotMgr.addArrow(nfx, nfy, ntx, nty, "", "amber", 1800)
+          c.annotMgr.showVirtualCursor(ntx, nty, "Spacefall", 1800)
+        discard executeToolCall(c.autoState, "click", %*{"x": ntx, "y": nty, "button": "left"})
+        Sleep(120)
+        roiHashAfter = captureRectQuickHash(roiRect)
+        fullHashAfter = if hasLocalRoi: captureRectQuickHash(monRect) else: roiHashAfter
+        fgAfter = c.autoState.isForegroundOnTargetMonitor()
+        roiChanged = (roiHashBefore != 0'u64 and roiHashAfter != 0'u64 and roiHashBefore != roiHashAfter)
+        fullChanged = (fullHashBefore != 0'u64 and fullHashAfter != 0'u64 and fullHashBefore != fullHashAfter)
+        winChanged = (fgAfter.fgHwnd != fgBefore.fgHwnd or fgAfter.title != fgBefore.title)
+        if roiChanged or fullChanged or winChanged:
+          adjustment = tag
+          result.summary.add(" [AUTO-ADJUSTED: " & tag & " -> VERIFIED]")
+          break
+    elif fnName == "click":
+      let bx = fnArgs{"x"}.getFloat(500.0)
+      let by = fnArgs{"y"}.getFloat(500.0)
+      let btn = fnArgs{"button"}.getStr("left")
+      for (dx, dy) in ClickAdjustOffsets:
+        if c.autoState.emergencyStopped.load(): break
+        let nx = clamp(bx + dx, 2.0, 998.0)
+        let ny = clamp(by + dy, 2.0, 998.0)
+        if c.annotMgr != nil:
+          c.annotMgr.showVirtualCursor(nx, ny, "Adjusting...", 1500)
+        discard executeToolCall(c.autoState, "click", %*{"x": nx, "y": ny, "button": btn})
+        Sleep(115)
+        roiHashAfter = captureRectQuickHash(roiRect)
+        fullHashAfter = if hasLocalRoi: captureRectQuickHash(monRect) else: roiHashAfter
+        fgAfter = c.autoState.isForegroundOnTargetMonitor()
+        roiChanged = (roiHashBefore != 0'u64 and roiHashAfter != 0'u64 and roiHashBefore != roiHashAfter)
+        fullChanged = (fullHashBefore != 0'u64 and fullHashAfter != 0'u64 and fullHashBefore != fullHashAfter)
+        winChanged = (fgAfter.fgHwnd != fgBefore.fgHwnd or fgAfter.title != fgBefore.title)
+        if roiChanged or fullChanged or winChanged:
+          adjustment = "offset(" & $int(dx) & "," & $int(dy) & ")"
+          result.summary.add(" [AUTO-ADJUSTED: " & adjustment & " -> VERIFIED]")
+          break
+
+  result.verified = roiChanged or fullChanged or winChanged
+  result.adjustment = adjustment
+  result.roiRect = roiRect
+  result.hasLocalRoi = hasLocalRoi
+  result.roiChanged = roiChanged
+  result.fullChanged = fullChanged
+  result.winChanged = winChanged
+  result.fullHashAfter = fullHashAfter
+  result.fgAfter = fgAfter
+
 proc executeLocalVlmTurnThread(c: GeminiLiveClient) {.thread.} =
   {.gcsafe.}:
     defer:
@@ -758,62 +900,111 @@ proc executeLocalVlmTurnThread(c: GeminiLiveClient) {.thread.} =
       if c.running.load():
         c.setState(lsLive, "Local VLM • $0.00")
     try:
-      var promptText = ""
+      var basePrompt = ""
       withLock(c.statusTextLock):
-        promptText = c.localTurnPrompt
+        basePrompt = c.localTurnPrompt
 
-      c.setState(lsActing, "Local VLM thinking...")
       let monRect = c.autoState.getTargetMonitor()
-      let jpg = captureRectToJpeg(monRect, maxWidth = 512, quality = 68)
       let sysPrompt =
         "You are Spacefall, a fast Windows desktop vision agent running locally on llama.cpp ($0 cost). " &
         "Coordinates (x, y) use normalized 0..1000 on the watched monitor (top-left=0,0, bottom-right=1000,1000). " &
         "Call tools (click, drag, type_text, press_key, annotate_arrow, annotate_text) cleanly when asked to act. " &
         "Always verify orientation carefully: in board games like chess/Lichess, the BOTTOM side is ALWAYS YOU (me) and the TOP is the opponent. " &
-        "Keep text replies concise and direct."
+        "NEVER claim an action already succeeded before trying and verifying it on screen."
 
-      let res = callLocalVlmChat(c.cfg.localUrl, c.cfg.localModel, sysPrompt, promptText, jpg, maxTokens = 280)
-      if not res.ok:
-        c.emitLog(lkError, "Local VLM error: " & res.err)
-        return
+      var attemptsLog: seq[string] = @[]
+      var anyTried = false
+      var verifiedSuccess = false
+      var finalSummary = ""
+      var finalSay = ""
+      const MaxLocalRounds = 3
 
-      if res.promptTokens > 0 or res.completionTokens > 0:
-        withLock(c.usageLock):
-          c.accInputTokens += res.promptTokens
-          c.accOutputTokens += res.completionTokens
+      for roundIdx in 1 .. MaxLocalRounds:
+        if not c.running.load() or c.autoState.emergencyStopped.load():
+          break
+        c.setState(lsActing, "Local VLM try #" & $roundIdx & "...")
+        let jpg = captureRectToJpeg(monRect, maxWidth = 512, quality = 68)
 
-      for tc in res.toolCalls:
-        if not c.running.load(): break
-        let fnName = tc.name
-        let fnArgs = tc.args
-        if c.annotMgr != nil:
-          if fnName == "click":
-            c.annotMgr.showVirtualCursor(fnArgs{"x"}.getFloat(500.0), fnArgs{"y"}.getFloat(500.0), "Spacefall", 2200)
-          elif fnName == "drag":
-            let fx = fnArgs{"from_x"}.getFloat(500.0)
-            let fy = fnArgs{"from_y"}.getFloat(500.0)
-            let tx = fnArgs{"to_x"}.getFloat(500.0)
-            let ty = fnArgs{"to_y"}.getFloat(500.0)
-            c.annotMgr.addArrow(fx, fy, tx, ty, "", "teal", 2500)
-            c.annotMgr.showVirtualCursor(tx, ty, "Spacefall", 2200)
-          elif fnName == "annotate_arrow":
-            c.annotMgr.addArrow(fnArgs{"from_x"}.getFloat(300.0), fnArgs{"from_y"}.getFloat(300.0),
-              fnArgs{"to_x"}.getFloat(500.0), fnArgs{"to_y"}.getFloat(500.0),
-              fnArgs{"label"}.getStr(""), fnArgs{"color"}.getStr("teal"), 4000)
-            c.emitLog(lkTool, "annotate_arrow")
+        let roundPrompt =
+          if attemptsLog.len == 0:
+            basePrompt
+          else:
+            basePrompt & "\n\nPREVIOUS ATTEMPTS FAILED (NO VERIFIED SCREEN CHANGE): [" &
+            attemptsLog.join("; ") & "]. Inspect the FRESH screenshot above carefully, adjust your coordinates or pick a valid target, and try again!"
+
+        let res = callLocalVlmChat(c.cfg.localUrl, c.cfg.localModel, sysPrompt, roundPrompt, jpg, maxTokens = 240)
+        if not res.ok:
+          c.emitLog(lkError, "Local VLM error (try #" & $roundIdx & "): " & res.err)
+          attemptsLog.add("try#" & $roundIdx & ":VLM_ERROR")
+          continue
+
+        if res.promptTokens > 0 or res.completionTokens > 0:
+          withLock(c.usageLock):
+            c.accInputTokens += res.promptTokens
+            c.accOutputTokens += res.completionTokens
+
+        finalSay = res.text
+        if res.toolCalls.len == 0:
+          if isPrematureSuccessClaim(res.text):
+            let note = "try#" & $roundIdx & ":FAILED(no tool called; suppressed premature '" & res.text & "')"
+            attemptsLog.add(note)
+            c.emitLog(lkTool, note)
+            continue # Retry and force model to emit a real click/drag tool!
+          else:
+            # Pure conversational answer (no action requested)
+            break
+
+        var roundVerified = false
+        for tc in res.toolCalls:
+          if not c.running.load(): break
+          let fnName = tc.name
+          let fnArgs = tc.args
+          if fnName == "annotate_arrow":
+            if c.annotMgr != nil:
+              c.annotMgr.addArrow(fnArgs{"from_x"}.getFloat(300.0), fnArgs{"from_y"}.getFloat(300.0),
+                fnArgs{"to_x"}.getFloat(500.0), fnArgs{"to_y"}.getFloat(500.0),
+                fnArgs{"label"}.getStr(""), fnArgs{"color"}.getStr("teal"), 4000)
+            c.emitLog(lkTool, "try#" & $roundIdx & ": annotate_arrow [VERIFIED]")
+            anyTried = true
+            roundVerified = true
+            finalSummary = "annotate_arrow"
             continue
           elif fnName == "annotate_text":
-            c.annotMgr.addText(fnArgs{"x"}.getFloat(500.0), fnArgs{"y"}.getFloat(200.0),
-              fnArgs{"text"}.getStr(""), fnArgs{"color"}.getStr("teal"), 4000)
-            c.emitLog(lkTool, "annotate_text")
+            if c.annotMgr != nil:
+              c.annotMgr.addText(fnArgs{"x"}.getFloat(500.0), fnArgs{"y"}.getFloat(200.0),
+                fnArgs{"text"}.getStr(""), fnArgs{"color"}.getStr("teal"), 4000)
+            c.emitLog(lkTool, "try#" & $roundIdx & ": annotate_text [VERIFIED]")
+            anyTried = true
+            roundVerified = true
+            finalSummary = "annotate_text"
             continue
 
-        let (summary, _, _) = executeToolCall(c.autoState, fnName, fnArgs)
-        c.emitLog(lkTool, summary)
-        Sleep(90)
+          anyTried = true
+          let preHash = captureRectQuickHash(monRect)
+          let fgBefore = c.autoState.isForegroundOnTargetMonitor()
+          let step = c.executeVerifiedWithAutoAdjust(fnName, fnArgs, monRect, preHash, fgBefore, c.debugMode.load())
+          finalSummary = step.summary
+          if step.verified:
+            roundVerified = true
+            let tag = "try#" & $roundIdx & " [SUCCESS]: " & step.summary
+            attemptsLog.add(tag)
+            c.emitLog(lkTool, tag)
+            if c.annotMgr != nil:
+              c.annotMgr.addText(165.0, 295.0, "Verified: " & step.summary, "green", 3200)
+          else:
+            let tag = "try#" & $roundIdx & " [FAILED - no visual change]: " & step.summary
+            attemptsLog.add(tag)
+            c.emitLog(lkTool, tag)
+            if c.annotMgr != nil:
+              c.annotMgr.addText(165.0, 295.0, "Retry #" & $roundIdx & " missed — optimizing...", "amber", 2500)
 
-      if res.text.len > 0:
-        c.emitLog(lkGemini, res.text)
+        if roundVerified:
+          verifiedSuccess = true
+          break
+
+      let honestMsg = formatVerifiedOutcome(finalSay, anyTried, verifiedSuccess, finalSummary, attemptsLog)
+      if honestMsg.len > 0:
+        c.emitLog(lkGemini, honestMsg)
     except CatchableError as e:
       c.emitLog(lkError, "Local VLM exception: " & e.msg)
 
@@ -1404,55 +1595,17 @@ proc handleServerMessage(c: GeminiLiveClient, rawJson: string) =
           false, "", false, monRect
         )
 
-      # Compute formal local ROI around click/drag/scroll point, or active window ROI for type_text/press_key
-      var roiRect = monRect
-      var hasLocalRoi = false
-      if fnName == "click":
-        let (px, py) = normToPixel(monRect, fnArgs{"x"}.getFloat(500.0), fnArgs{"y"}.getFloat(500.0))
-        roiRect = computeActionRoi(monRect, px, py, 240, 160)
-        hasLocalRoi = true
-      elif fnName == "drag":
-        let (px, py) = normToPixel(monRect, fnArgs{"to_x"}.getFloat(500.0), fnArgs{"to_y"}.getFloat(500.0))
-        roiRect = computeActionRoi(monRect, px, py, 260, 180)
-        hasLocalRoi = true
-      elif fnName in ["type_text", "press_key"] and fgBefore.ok and fgBefore.fgHwnd != nil:
-        var wrc: RECT
-        if GetWindowRect(fgBefore.fgHwnd, addr wrc) != 0:
-          roiRect = clampRectToMonitor(wrc, monRect)
-          hasLocalRoi = (roiRect.width < monRect.width or roiRect.height < monRect.height)
-
-      let roiHashBefore = if hasLocalRoi: captureRectQuickHash(roiRect) else: preFullHash
-      let fullHashBefore = preFullHash
-
-      if c.annotMgr != nil:
-        if fnName == "click":
-          let nx = fnArgs{"x"}.getFloat(500.0)
-          let ny = fnArgs{"y"}.getFloat(500.0)
-          c.annotMgr.showVirtualCursor(nx, ny, "Spacefall", 2000)
-          if dbgOn:
-            c.annotMgr.addCircle(nx, ny, 20.0, "", "teal", 1200)
-        elif fnName == "drag":
-          let fx = fnArgs{"from_x"}.getFloat(500.0)
-          let fy = fnArgs{"from_y"}.getFloat(500.0)
-          let tx = fnArgs{"to_x"}.getFloat(500.0)
-          let ty = fnArgs{"to_y"}.getFloat(500.0)
-          c.annotMgr.addArrow(fx, fy, tx, ty, "", "teal", 2400)
-          c.annotMgr.showVirtualCursor(tx, ty, "Spacefall", 2200)
-
-      var summary: string
-      var respObj: JsonNode
-      var needFrame: bool
-      (summary, respObj, needFrame) = executeToolCall(c.autoState, fnName, fnArgs)
-      discard needFrame
-
-      # Formal post-action ROI & full-screen visual verification!
-      Sleep(95)
-      let roiHashAfter = captureRectQuickHash(roiRect)
-      let fullHashAfter = if hasLocalRoi: captureRectQuickHash(monRect) else: roiHashAfter
-      let fgAfter = c.autoState.isForegroundOnTargetMonitor()
-      let roiChanged = (roiHashBefore != 0'u64 and roiHashAfter != 0'u64 and roiHashBefore != roiHashAfter)
-      let fullChanged = (fullHashBefore != 0'u64 and fullHashAfter != 0'u64 and fullHashBefore != fullHashAfter)
-      let winChanged = (fgAfter.fgHwnd != fgBefore.fgHwnd or fgAfter.title != curWinBefore)
+      # Execute with formal ROI verification + automatic click/drag failure adjustment!
+      let adj = c.executeVerifiedWithAutoAdjust(fnName, fnArgs, monRect, preFullHash, fgBefore, dbgOn)
+      let summary = adj.summary
+      var respObj = adj.respObj
+      let roiRect = adj.roiRect
+      let hasLocalRoi = adj.hasLocalRoi
+      let roiChanged = adj.roiChanged
+      let fullChanged = adj.fullChanged
+      let winChanged = adj.winChanged
+      let fullHashAfter = adj.fullHashAfter
+      let fgAfter = adj.fgAfter
       let incompleteSent = respObj{"incomplete_sentence"}.getBool(false)
       let needsCleanup = respObj{"needs_cleanup_or_undo"}.getBool(false)
       let nonIntrusiveClick =
@@ -1466,6 +1619,9 @@ proc handleServerMessage(c: GeminiLiveClient, rawJson: string) =
       let roiVerifiable = hasLocalRoi and roiChanged and (not winChanged) and (fgAfter.ok or nonIntrusiveClick) and
                           (not drift.screenDrift) and (not drift.tabOrWinDrift) and (not needsCleanup)
 
+      respObj["attempt_status"] = %(if adj.verified: "SUCCESS" else: "FAILED")
+      if adj.adjustment.len > 0:
+        respObj["adjustment_applied"] = %adj.adjustment
       respObj["verification_mode"] = %(if roiVerifiable: "roi_screenshot" else: "full_screen_fallback")
       respObj["roi_rect"] = %*{"left": roiRect.left, "top": roiRect.top, "width": roiRect.width, "height": roiRect.height}
       respObj["roi_changed"] = %roiChanged
