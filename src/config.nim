@@ -2,6 +2,13 @@
 import std/[os, strutils, parseopt]
 
 type
+  CurrencyDef* = object
+    code*: string
+    symbol*: string
+    name*: string
+    perUsd*: float64
+    decimals*: int
+
   SpacefallConfig* = object
     backend*: string            ## "vertex" (gcloud OAuth) or "apikey" (AI Studio key)
     project*: string
@@ -26,6 +33,72 @@ type
     outputUsdPer1M*: float64
     usdToInr*: float64
     showUsageBesideMic*: bool
+    activeCurrencies*: seq[string]  ## 0, 1, or 2 currency codes max
+    recentCurrencies*: seq[string]  ## Recently used currencies shown above "Other currencies"
+
+const
+  AllCurrencies*: array[36, CurrencyDef] = [
+    CurrencyDef(code: "INR", symbol: "₹", name: "Indian Rupee", perUsd: 86.0, decimals: 2),
+    CurrencyDef(code: "USD", symbol: "$", name: "US Dollar", perUsd: 1.0, decimals: 3),
+    CurrencyDef(code: "EUR", symbol: "€", name: "Euro", perUsd: 0.92, decimals: 3),
+    CurrencyDef(code: "GBP", symbol: "£", name: "British Pound", perUsd: 0.79, decimals: 3),
+    CurrencyDef(code: "JPY", symbol: "¥", name: "Japanese Yen", perUsd: 155.0, decimals: 1),
+    CurrencyDef(code: "AUD", symbol: "A$", name: "Australian Dollar", perUsd: 1.56, decimals: 2),
+    CurrencyDef(code: "CAD", symbol: "C$", name: "Canadian Dollar", perUsd: 1.42, decimals: 2),
+    CurrencyDef(code: "CHF", symbol: "CHF ", name: "Swiss Franc", perUsd: 0.89, decimals: 2),
+    CurrencyDef(code: "CNY", symbol: "¥", name: "Chinese Yuan", perUsd: 7.28, decimals: 2),
+    CurrencyDef(code: "HKD", symbol: "HK$", name: "Hong Kong Dollar", perUsd: 7.78, decimals: 2),
+    CurrencyDef(code: "SGD", symbol: "S$", name: "Singapore Dollar", perUsd: 1.35, decimals: 2),
+    CurrencyDef(code: "AED", symbol: "AED ", name: "UAE Dirham", perUsd: 3.67, decimals: 2),
+    CurrencyDef(code: "SAR", symbol: "SAR ", name: "Saudi Riyal", perUsd: 3.75, decimals: 2),
+    CurrencyDef(code: "KRW", symbol: "₩", name: "South Korean Won", perUsd: 1430.0, decimals: 0),
+    CurrencyDef(code: "BRL", symbol: "R$", name: "Brazilian Real", perUsd: 6.05, decimals: 2),
+    CurrencyDef(code: "MXN", symbol: "MX$", name: "Mexican Peso", perUsd: 20.2, decimals: 2),
+    CurrencyDef(code: "NZD", symbol: "NZ$", name: "New Zealand Dollar", perUsd: 1.74, decimals: 2),
+    CurrencyDef(code: "SEK", symbol: "kr", name: "Swedish Krona", perUsd: 10.9, decimals: 2),
+    CurrencyDef(code: "NOK", symbol: "kr", name: "Norwegian Krone", perUsd: 11.2, decimals: 2),
+    CurrencyDef(code: "DKK", symbol: "kr", name: "Danish Krone", perUsd: 7.05, decimals: 2),
+    CurrencyDef(code: "PLN", symbol: "zł", name: "Polish Zloty", perUsd: 4.08, decimals: 2),
+    CurrencyDef(code: "CZK", symbol: "Kč", name: "Czech Koruna", perUsd: 24.0, decimals: 2),
+    CurrencyDef(code: "HUF", symbol: "Ft", name: "Hungarian Forint", perUsd: 392.0, decimals: 1),
+    CurrencyDef(code: "TRY", symbol: "₺", name: "Turkish Lira", perUsd: 35.2, decimals: 2),
+    CurrencyDef(code: "ZAR", symbol: "R", name: "South African Rand", perUsd: 18.4, decimals: 2),
+    CurrencyDef(code: "THB", symbol: "฿", name: "Thai Baht", perUsd: 34.4, decimals: 2),
+    CurrencyDef(code: "MYR", symbol: "RM", name: "Malaysian Ringgit", perUsd: 4.46, decimals: 2),
+    CurrencyDef(code: "IDR", symbol: "Rp", name: "Indonesian Rupiah", perUsd: 16200.0, decimals: 0),
+    CurrencyDef(code: "PHP", symbol: "₱", name: "Philippine Peso", perUsd: 58.5, decimals: 2),
+    CurrencyDef(code: "VND", symbol: "₫", name: "Vietnamese Dong", perUsd: 25400.0, decimals: 0),
+    CurrencyDef(code: "TWD", symbol: "NT$", name: "New Taiwan Dollar", perUsd: 32.6, decimals: 2),
+    CurrencyDef(code: "ILS", symbol: "₪", name: "Israeli Shekel", perUsd: 3.65, decimals: 2),
+    CurrencyDef(code: "PKR", symbol: "Rs", name: "Pakistani Rupee", perUsd: 278.0, decimals: 1),
+    CurrencyDef(code: "BDT", symbol: "৳", name: "Bangladeshi Taka", perUsd: 120.0, decimals: 1),
+    CurrencyDef(code: "LKR", symbol: "Rs", name: "Sri Lankan Rupee", perUsd: 295.0, decimals: 1),
+    CurrencyDef(code: "NPR", symbol: "Rs", name: "Nepalese Rupee", perUsd: 137.0, decimals: 1)
+  ]
+
+proc findCurrency*(code: string): CurrencyDef =
+  let up = code.toUpperAscii()
+  for c in AllCurrencies:
+    if c.code == up:
+      return c
+  return AllCurrencies[1] # USD fallback
+
+proc formatCurrencyAmount*(cfg: SpacefallConfig, code: string, usdAmount: float64): string =
+  let c = findCurrency(code)
+  let rate = if c.code == "INR": cfg.usdToInr else: c.perUsd
+  let val = usdAmount * rate
+  let decs = if c.decimals >= 3 and val >= 0.10: 2 else: c.decimals
+  return c.symbol & formatFloat(val, ffDecimal, decs)
+
+proc parseCurrencyList(raw: string): seq[string] =
+  result = @[]
+  for part in raw.split(','):
+    let code = part.strip().toUpperAscii()
+    if code.len == 3 and code notin result:
+      for c in AllCurrencies:
+        if c.code == code:
+          result.add(code)
+          break
 
 proc defaultConfig*(): SpacefallConfig =
   SpacefallConfig(
@@ -51,7 +124,9 @@ proc defaultConfig*(): SpacefallConfig =
     inputUsdPer1M: 0.50,
     outputUsdPer1M: 2.00,
     usdToInr: 86.0,
-    showUsageBesideMic: false
+    showUsageBesideMic: false,
+    activeCurrencies: @["INR", "USD"],
+    recentCurrencies: @["INR", "USD", "EUR", "GBP", "JPY"]
   )
 
 proc configPath*(): string =
@@ -95,6 +170,8 @@ input_usd_per_1m=$19
 output_usd_per_1m=$20
 usd_to_inr=$21
 show_usage_beside_mic=$22
+active_currencies=$23
+recent_currencies=$24
 """ % [
     cfg.backend,
     cfg.project,
@@ -117,7 +194,9 @@ show_usage_beside_mic=$22
     formatFloat(cfg.inputUsdPer1M, ffDecimal, 2),
     formatFloat(cfg.outputUsdPer1M, ffDecimal, 2),
     formatFloat(cfg.usdToInr, ffDecimal, 1),
-    $cfg.showUsageBesideMic
+    $cfg.showUsageBesideMic,
+    cfg.activeCurrencies.join(","),
+    cfg.recentCurrencies.join(",")
   ]
   try:
     writeFile(target, content)
@@ -176,6 +255,13 @@ proc loadConfig*(): SpacefallConfig =
           except ValueError: discard
         of "show_usage_beside_mic":
           result.showUsageBesideMic = v.toLowerAscii() in ["true", "1", "yes"]
+        of "active_currencies":
+          let parsed = parseCurrencyList(v)
+          result.activeCurrencies = if parsed.len > 2: parsed[0 .. 1] else: parsed
+        of "recent_currencies":
+          let parsed = parseCurrencyList(v)
+          if parsed.len > 0:
+            result.recentCurrencies = parsed
         else: discard
     except IOError:
       discard

@@ -30,6 +30,7 @@ const
   MenuMicDefault = 2999'u64
   MenuMicBase = 3000'u64
   MenuFpsBase = 3500'u64
+  MenuCurrBase = 3600'u64
   MenuToggleUsageBadge = 1011'u64
   MenuResetUsage = 1012'u64
   MenuChangeBilling = 1013'u64
@@ -153,6 +154,7 @@ proc drawTextGdip(g: GpGraphics, text: string, x, y, w, h: cfloat,
 
   discard GdipSetStringFormatAlign(fmt, hAlign)
   discard GdipSetStringFormatLineAlign(fmt, vAlign)
+  discard GdipSetStringFormatFlags(fmt, 0x00005000'i32) # NoWrap | NoClip
   discard GdipSetStringFormatTrimming(fmt, StringTrimmingEllipsisCharacter)
 
   var brush: GpSolidFill = nil
@@ -161,6 +163,106 @@ proc drawTextGdip(g: GpGraphics, text: string, x, y, w, h: cfloat,
     var rc = RectF(X: x, Y: y, Width: w, Height: h)
     discard GdipDrawString(g, addr txtW[0], INT(txtW.len - 1), fnt, addr rc, fmt, brush)
     discard GdipDeleteBrush(brush)
+
+proc hasImpactGlyphs(s: string): bool =
+  ## Impact on Windows covers ASCII plus €, £, ¥; other Unicode currency symbols (₹, ₩, ₺, ฿, etc.)
+  ## need Segoe UI fallback for the symbol while keeping Impact for the digits.
+  for c in s:
+    if ord(c) >= 128:
+      return false
+  return true
+
+proc drawTextTight(g: GpGraphics, text: string, x, y, w, h: cfloat,
+                   size: cfloat, color: uint32,
+                   hAlign = StringAlignmentCenter, vAlign = StringAlignmentCenter,
+                   fontName = "Impact", bold = false) =
+  ## Draws condensed tight-tracking text using GenericTypographic format (0px extra side/height padding).
+  if text.len == 0:
+    return
+  let fnW = toWide(fontName)
+  var fam: GpFontFamily = nil
+  if GdipCreateFontFamilyFromName(addr fnW[0], nil, addr fam) != 0 or fam == nil:
+    let fbW = toWide("Segoe UI")
+    if GdipCreateFontFamilyFromName(addr fbW[0], nil, addr fam) != 0 or fam == nil:
+      return
+  defer: discard GdipDeleteFontFamily(fam)
+
+  var fnt: GpFont = nil
+  let style = if bold: FontStyleBold else: FontStyleRegular
+  if GdipCreateFont(fam, size, style, UnitPixel, addr fnt) != 0 or fnt == nil:
+    return
+  defer: discard GdipDeleteFont(fnt)
+
+  var genFmt: GpStringFormat = nil
+  var fmt: GpStringFormat = nil
+  if GdipStringFormatGetGenericTypographic(addr genFmt) == 0 and genFmt != nil:
+    discard GdipCloneStringFormat(genFmt, addr fmt)
+  if fmt == nil:
+    if GdipCreateStringFormat(0, 0, addr fmt) != 0 or fmt == nil:
+      return
+  defer: discard GdipDeleteStringFormat(fmt)
+
+  discard GdipSetStringFormatAlign(fmt, hAlign)
+  discard GdipSetStringFormatLineAlign(fmt, vAlign)
+  discard GdipSetStringFormatFlags(fmt, 0x00005000'i32) # NoWrap | NoClip
+
+  var brush: GpSolidFill = nil
+  if GdipCreateSolidFill(color, addr brush) == 0 and brush != nil:
+    let txtW = toWide(text)
+    var rc = RectF(X: x, Y: y, Width: w, Height: h)
+    discard GdipDrawString(g, addr txtW[0], INT(txtW.len - 1), fnt, addr rc, fmt, brush)
+    discard GdipDeleteBrush(brush)
+
+proc measureTightWidth(g: GpGraphics, text: string, size: cfloat, fontName = "Impact", bold = false): cfloat =
+  if text.len == 0: return 0.0'f32
+  let fnW = toWide(fontName)
+  var fam: GpFontFamily = nil
+  if GdipCreateFontFamilyFromName(addr fnW[0], nil, addr fam) != 0 or fam == nil:
+    let fbW = toWide("Segoe UI")
+    if GdipCreateFontFamilyFromName(addr fbW[0], nil, addr fam) != 0 or fam == nil:
+      return cfloat(text.len) * size * 0.5'f32
+  defer: discard GdipDeleteFontFamily(fam)
+  var fnt: GpFont = nil
+  let style = if bold: FontStyleBold else: FontStyleRegular
+  if GdipCreateFont(fam, size, style, UnitPixel, addr fnt) != 0 or fnt == nil:
+    return cfloat(text.len) * size * 0.5'f32
+  defer: discard GdipDeleteFont(fnt)
+  var genFmt: GpStringFormat = nil
+  var fmt: GpStringFormat = nil
+  if GdipStringFormatGetGenericTypographic(addr genFmt) == 0 and genFmt != nil:
+    discard GdipCloneStringFormat(genFmt, addr fmt)
+  if fmt == nil:
+    discard GdipCreateStringFormat(0, 0, addr fmt)
+  defer:
+    if fmt != nil: discard GdipDeleteStringFormat(fmt)
+  let txtW = toWide(text)
+  var layout = RectF(X: 0, Y: 0, Width: 300, Height: 60)
+  var bounds: RectF
+  if GdipMeasureString(g, addr txtW[0], INT(txtW.len - 1), fnt, addr layout, fmt, addr bounds, nil, nil) == 0:
+    return bounds.Width
+  return cfloat(text.len) * size * 0.5'f32
+
+proc drawCurrencyTight(g: GpGraphics, cfg: SpacefallConfig, code: string, usdAmount: float64,
+                       x, y, w, h, size: cfloat, color: uint32) =
+  ## Draws currency with Impact digits and Segoe UI fallback for Unicode symbols like ₹/₩/₺.
+  let c = findCurrency(code)
+  let rate = if c.code == "INR": cfg.usdToInr else: c.perUsd
+  let val = usdAmount * rate
+  let decs = if c.decimals >= 3 and val >= 0.10: 2 else: c.decimals
+  let numStr = formatFloat(val, ffDecimal, decs)
+  if hasImpactGlyphs(c.symbol) or c.symbol in ["€", "£", "¥"]:
+    drawTextTight(g, c.symbol & numStr, x, y, w, h, size, color,
+      hAlign = StringAlignmentCenter, vAlign = StringAlignmentCenter, fontName = "Impact")
+  else:
+    let symSize = size * 0.88'f32
+    let symW = measureTightWidth(g, c.symbol, symSize, "Segoe UI", bold = true)
+    let numW = measureTightWidth(g, numStr, size, "Impact", bold = false)
+    let totalW = symW + numW
+    let startX = x + max(0.0'f32, (w - totalW) * 0.5'f32)
+    drawTextTight(g, c.symbol, startX, y, symW + 2.0, h, symSize, color,
+      hAlign = StringAlignmentNear, vAlign = StringAlignmentCenter, fontName = "Segoe UI", bold = true)
+    drawTextTight(g, numStr, startX + symW, y, numW + 2.0, h, size, color,
+      hAlign = StringAlignmentNear, vAlign = StringAlignmentCenter, fontName = "Impact", bold = false)
 
 # ---- Spacefall Vector Emblem & Mic Icon ----
 
@@ -602,23 +704,64 @@ proc formatCompactTokens(t: int64): string =
   else:
     return $t
 
-proc formatUsd(v: float64): string =
-  if v < 0.10: "$" & formatFloat(v, ffDecimal, 3)
-  else: "$" & formatFloat(v, ffDecimal, 2)
-
-proc formatInr(v: float64): string =
-  "₹" & formatFloat(v, ffDecimal, 2)
-
 proc refreshBillingSnapshot(app: AppUi) =
   if app.client != nil:
     app.billingSnapshot = app.client.getUsageSnapshot()
+
+proc usageBadgeWidth(app: AppUi): int32 =
+  ## Ultra-narrow width for stacked Impact currencies-over-tokens (1px L/R padding, 0px top/bottom margin).
+  if not app.showUsageBadge:
+    return 0'i32
+  let tokStr = formatCompactTokens(app.billingSnapshot.totalTokens) & "t"
+  var maxLen = tokStr.len
+  for code in app.cfg.activeCurrencies:
+    let c = findCurrency(code)
+    let rate = if c.code == "INR": app.cfg.usdToInr else: c.perUsd
+    let val = app.billingSnapshot.usd * rate
+    let decs = if c.decimals >= 3 and val >= 0.10: 2 else: c.decimals
+    # Count visual glyph count (UTF-8 multi-byte symbols like ₹ count as 1 glyph)
+    let glyphs = 1 + formatFloat(val, ffDecimal, decs).len
+    if glyphs > maxLen:
+      maxLen = glyphs
+  # Impact condensed glyphs are ~8px wide at 17-22px height + 1px L/R padding
+  return clamp(int32(maxLen * 8 + 8), 40'i32, 82'i32)
+
+proc toggleCurrencySelection(app: AppUi, code: string) =
+  ## Toggles currency in activeCurrencies (0, 1, or 2 max) and updates recentCurrencies.
+  let up = code.toUpperAscii()
+  var idx = -1
+  for i, c in app.cfg.activeCurrencies:
+    if c == up:
+      idx = i
+      break
+  if idx >= 0:
+    app.cfg.activeCurrencies.delete(idx)
+  else:
+    if app.cfg.activeCurrencies.len >= 2:
+      # Replace oldest active currency to enforce max 2
+      app.cfg.activeCurrencies.delete(0)
+    app.cfg.activeCurrencies.add(up)
+
+  # Move selected/toggled currency to the top of recentCurrencies (keep up to 6 recent)
+  var rIdx = -1
+  for i, c in app.cfg.recentCurrencies:
+    if c == up:
+      rIdx = i
+      break
+  if rIdx >= 0:
+    app.cfg.recentCurrencies.delete(rIdx)
+  app.cfg.recentCurrencies.insert(up, 0)
+  if app.cfg.recentCurrencies.len > 6:
+    app.cfg.recentCurrencies.setLen(6)
+
+  saveConfig(app.cfg)
 
 proc updateLayout*(app: AppUi, w, h: int32) =
   app.iconRect = RECT(left: 10, top: 10, right: 44, bottom: 44)
   app.micRect = RECT(left: w - 46, top: 10, right: w - 10, bottom: 44)
   if app.hEdit != nil:
     let editX = 56'i32
-    let usageReserve = if app.showUsageBadge: 158'i32 else: 0'i32
+    let usageReserve = if app.showUsageBadge: app.usageBadgeWidth() + 6'i32 else: 0'i32
     let editW = max(80'i32, w - 56 - 56 - usageReserve)
     discard MoveWindow(app.hEdit, editX, 16, editW, 24, 1)
 
@@ -679,17 +822,38 @@ proc paintWindow*(app: AppUi, hdc: HDC, w, h: int32) =
 
   # 2. Middle: Textbox sits seamlessly at x=56..w-56 (narrowed cleanly when usage badge is enabled)
 
-  # Optional compact usage badge beside the Mic icon (refreshed when right-click opens)
+  # Optional stacked condensed usage block beside the Mic icon (0px vertical padding, 1px horizontal padding)
+  # Currencies sit on top of tokens; supports 0, 1, or 2 currencies max.
   if app.showUsageBadge:
-    let badgeW = 150.0'f32
-    let badgeX = cfloat(w - 52) - badgeW
-    fillRoundRect(g, badgeX, 15.0, badgeW, 24.0, 12.0, ARGB(255, 22, 28, 42))
-    strokeRoundRect(g, badgeX, 15.0, badgeW, 24.0, 12.0, ARGB(140, 56, 70, 102), 1.0)
-    let badgeTxt = formatCompactTokens(app.billingSnapshot.totalTokens) & " · " &
-                   formatUsd(app.billingSnapshot.usd) & " · " &
-                   formatInr(app.billingSnapshot.inr)
-    drawTextGdip(g, badgeTxt, badgeX + 4.0, 15.0, badgeW - 8.0, 24.0, 10.5,
-      ARGB(255, 168, 184, 212), hAlign = StringAlignmentCenter)
+    let tokTxt = formatCompactTokens(app.billingSnapshot.totalTokens) & "t"
+    let nCur = min(2, app.cfg.activeCurrencies.len)
+    let badgeW = cfloat(app.usageBadgeWidth())
+    let badgeX = cfloat(w - 49) - badgeW
+    let padX = 1.0'f32
+    let innerW = max(10.0'f32, badgeW - padX * 2.0'f32)
+
+    # Full-height 0px vertical margin container with 1px horizontal padding
+    fillRoundRect(g, badgeX, 0.0, badgeW, cfloat(BarHeight), 4.0, ARGB(210, 19, 24, 36))
+    strokeRoundRect(g, badgeX, 0.5, badgeW, cfloat(BarHeight - 1), 4.0, ARGB(100, 52, 66, 98), 1.0)
+
+    if nCur == 0:
+      # 0 currencies: tall condensed tokens filling full 54px height (0px vertical margin)
+      drawTextTight(g, tokTxt, badgeX + padX, 0.0, innerW, cfloat(BarHeight), 30.0,
+        ARGB(255, 205, 222, 248), hAlign = StringAlignmentCenter, vAlign = StringAlignmentCenter)
+    elif nCur == 1:
+      # 1 currency on top (27px) + tokens on bottom (27px), 0px vertical margin
+      drawCurrencyTight(g, app.cfg, app.cfg.activeCurrencies[0], app.billingSnapshot.usd,
+        badgeX + padX, 0.0, innerW, 27.0, 23.0, ARGB(255, 94, 234, 212))
+      drawTextTight(g, tokTxt, badgeX + padX, 27.0, innerW, 27.0, 22.0,
+        ARGB(255, 205, 220, 245), hAlign = StringAlignmentCenter, vAlign = StringAlignmentCenter)
+    else:
+      # 2 currencies stacked on top (18px each) + tokens on bottom (18px) = 54px, 0px vertical margin
+      drawCurrencyTight(g, app.cfg, app.cfg.activeCurrencies[0], app.billingSnapshot.usd,
+        badgeX + padX, 0.0, innerW, 18.0, 17.5, ARGB(255, 94, 234, 212))
+      drawCurrencyTight(g, app.cfg, app.cfg.activeCurrencies[1], app.billingSnapshot.usd,
+        badgeX + padX, 18.0, innerW, 18.0, 17.5, ARGB(255, 167, 139, 250))
+      drawTextTight(g, tokTxt, badgeX + padX, 36.0, innerW, 18.0, 17.0,
+        ARGB(255, 205, 220, 245), hAlign = StringAlignmentCenter, vAlign = StringAlignmentCenter)
 
   # 3. Right: Minimalist Mic Icon button
   drawMicIcon(g, cfloat(w - 28), 27.0, isLive, micMuted, app.hovered == hzMic, micLvl)
@@ -877,15 +1041,58 @@ proc showContextMenu(app: AppUi) =
       else: "Account: Not configured"
     addItem(hBillSub, 0, acctDisp, disabled = true)
     addItem(hBillSub, 0, "Tokens: " & $snap.totalTokens & "  (In: " & $snap.inputTokens & " / Out: " & $snap.outputTokens & ")", disabled = true)
-    addItem(hBillSub, 0, "Est. Cost: " & formatUsd(snap.usd) & "  |  " & formatInr(snap.inr), disabled = true)
+
+    var costParts: seq[string] = @[]
+    for code in app.cfg.activeCurrencies:
+      costParts.add(code & " " & formatCurrencyAmount(app.cfg, code, snap.usd))
+    if costParts.len == 0:
+      costParts.add("No currency selected (tokens only)")
+    addItem(hBillSub, 0, "Est. Cost: " & costParts.join("  |  "), disabled = true)
     addItem(hBillSub, 0, "Rate: $" & formatFloat(app.cfg.inputUsdPer1M, ffDecimal, 2) & "/1M in, $" &
-      formatFloat(app.cfg.outputUsdPer1M, ffDecimal, 2) & "/1M out (₹" &
-      formatFloat(app.cfg.usdToInr, ffDecimal, 0) & "/$)", disabled = true)
+      formatFloat(app.cfg.outputUsdPer1M, ffDecimal, 2) & "/1M out", disabled = true)
     discard AppendMenuW(hBillSub, MF_SEPARATOR, 0, nil)
+
+    # Currencies submenu (0, 1, or 2 currencies max: recent currencies above "Other currencies")
+    let hCurrSub = CreatePopupMenu()
+    if hCurrSub != nil:
+      # Recent currencies right at the top
+      for rCode in app.cfg.recentCurrencies:
+        var ci = -1
+        for idx, cd in AllCurrencies:
+          if cd.code == rCode:
+            ci = idx
+            break
+        if ci >= 0:
+          let cd = AllCurrencies[ci]
+          let isAct = cd.code in app.cfg.activeCurrencies
+          let lbl = cd.code & " (" & cd.symbol.strip() & ") — " & cd.name
+          addItem(hCurrSub, MenuCurrBase + uint64(ci), lbl, isAct)
+
+      discard AppendMenuW(hCurrSub, MF_SEPARATOR, 0, nil)
+
+      # Second nested submenu: "Other currencies" containing all remaining currencies
+      let hOtherCurr = CreatePopupMenu()
+      if hOtherCurr != nil:
+        for idx, cd in AllCurrencies:
+          if cd.code notin app.cfg.recentCurrencies:
+            let isAct = cd.code in app.cfg.activeCurrencies
+            let lbl = cd.code & " (" & cd.symbol.strip() & ") — " & cd.name
+            addItem(hOtherCurr, MenuCurrBase + uint64(idx), lbl, isAct)
+        let otherW = toWide("Other currencies")
+        discard AppendMenuW(hCurrSub, MF_POPUP or MF_STRING, cast[uint64](hOtherCurr), addr otherW[0])
+
+      let currLabel = "Currencies (" & $app.cfg.activeCurrencies.len & "/2): " &
+                      (if app.cfg.activeCurrencies.len > 0: app.cfg.activeCurrencies.join(", ") else: "None")
+      let currW = toWide(currLabel)
+      discard AppendMenuW(hBillSub, MF_POPUP or MF_STRING, cast[uint64](hCurrSub), addr currW[0])
+
     addItem(hBillSub, MenuChangeBilling, "Change Billing Account / Setup...")
     addItem(hBillSub, MenuToggleUsageBadge, "Show Usage Beside Mic", app.showUsageBadge)
     addItem(hBillSub, MenuResetUsage, "Reset Session Usage")
-    let billTitle = "Billing: " & formatCompactTokens(snap.totalTokens) & " tok | " & formatInr(snap.inr)
+
+    var billTitle = "Billing: " & formatCompactTokens(snap.totalTokens) & " tok"
+    for code in app.cfg.activeCurrencies:
+      billTitle.add(" | " & formatCurrencyAmount(app.cfg, code, snap.usd))
     let billW = toWide(billTitle)
     discard AppendMenuW(hMenu, MF_POPUP or MF_STRING, cast[uint64](hBillSub), addr billW[0])
 
@@ -962,6 +1169,14 @@ proc showContextMenu(app: AppUi) =
       app.client.setFps(chosenFps)
       saveConfig(app.cfg)
       app.appendLog(lkSystem, "Broadcast FPS set to " & formatFps(chosenFps) & " fps")
+    elif cmd >= MenuCurrBase and cmd < MenuCurrBase + uint64(AllCurrencies.len):
+      let chosenCurr = AllCurrencies[int(cmd - MenuCurrBase)]
+      app.toggleCurrencySelection(chosenCurr.code)
+      var rc: RECT
+      discard GetClientRect(app.hwnd, addr rc)
+      app.updateLayout(rc.width, rc.height)
+      app.appendLog(lkSystem, "Currencies (" & $app.cfg.activeCurrencies.len & "/2): " &
+        (if app.cfg.activeCurrencies.len > 0: app.cfg.activeCurrencies.join(", ") else: "None"))
 
   discard InvalidateRect(app.hwnd, nil, 0)
   if app.hEdit != nil:

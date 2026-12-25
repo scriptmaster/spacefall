@@ -880,10 +880,16 @@ proc GdipDeleteFontFamily*(fontFamily: GpFontFamily): INT {.dynlib: "gdiplus.dll
 proc GdipCreateFont*(fontFamily: GpFontFamily, emSize: cfloat, style: INT, unit: INT, font: ptr GpFont): INT {.dynlib: "gdiplus.dll", importc.}
 proc GdipDeleteFont*(font: GpFont): INT {.dynlib: "gdiplus.dll", importc.}
 proc GdipCreateStringFormat*(formatAttributes: INT, language: WORD, format: ptr GpStringFormat): INT {.dynlib: "gdiplus.dll", importc.}
+proc GdipStringFormatGetGenericTypographic*(format: ptr GpStringFormat): INT {.dynlib: "gdiplus.dll", importc.}
+proc GdipCloneStringFormat*(format: GpStringFormat, newFormat: ptr GpStringFormat): INT {.dynlib: "gdiplus.dll", importc.}
 proc GdipDeleteStringFormat*(format: GpStringFormat): INT {.dynlib: "gdiplus.dll", importc.}
 proc GdipSetStringFormatAlign*(format: GpStringFormat, align: INT): INT {.dynlib: "gdiplus.dll", importc.}
 proc GdipSetStringFormatLineAlign*(format: GpStringFormat, align: INT): INT {.dynlib: "gdiplus.dll", importc.}
+proc GdipSetStringFormatFlags*(format: GpStringFormat, flags: INT): INT {.dynlib: "gdiplus.dll", importc.}
 proc GdipSetStringFormatTrimming*(format: GpStringFormat, trimming: INT): INT {.dynlib: "gdiplus.dll", importc.}
+proc GdipMeasureString*(graphics: GpGraphics, str: PCWSTR, length: INT, font: GpFont,
+  layoutRect: ptr RectF, stringFormat: GpStringFormat, boundingBox: ptr RectF,
+  codepointsFitted: ptr INT, linesFilled: ptr INT): INT {.dynlib: "gdiplus.dll", importc.}
 proc GdipDrawString*(graphics: GpGraphics, str: PCWSTR, length: INT, font: GpFont,
   layoutRect: ptr RectF, stringFormat: GpStringFormat, brush: GpBrush): INT {.dynlib: "gdiplus.dll", importc.}
 proc GdipCreateBitmapFromHBITMAP*(hbm: HBITMAP, hpal: pointer, bitmap: ptr GpBitmap): INT {.dynlib: "gdiplus.dll", importc.}
