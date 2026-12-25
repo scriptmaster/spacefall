@@ -1,14 +1,14 @@
-## Minimal single-bar chromeless Spacefall HUD (Icon + Textbox + Mic) on the second monitor.
-## 100% pure Nim + Native Windows API (user32, gdi32, gdiplus, dwmapi).
+## Minimal single-bar chromeless Spacefall HUD (Icon + Textbox + Mic) with custom GDI+
+## rounded tabbed drawer: ( Activity ) ( Settings ) — 100% pure Nim + Native Win32 API.
 import std/[locks, math, strutils, atomics, times]
-import winapi, config, gcloud_auth, screen_capture, audio, gemini_live, settings_dialog
+import winapi, config, gcloud_auth, screen_capture, audio, gemini_live
 
 const
   WindowClassName = "SpacefallChromelessHUD"
   OverlayClassName = "SpacefallMonitorBorderOverlay"
   BarWidth* = 560'i32
   BarHeight* = 54'i32
-  DrawerHeight* = 180'i32
+  DrawerHeight* = 392'i32
   TimerAnimId = 1'u64
   TimerOverlayId = 2'u64
   TimerBillingId = 3'u64
@@ -17,8 +17,10 @@ const
   HotkeyMicId = 102'i32
   HotkeyMonId = 103'i32
   EditInputId = 201'i32
+  EditSettingsId = 202'i32
   WM_APP_UPDATE* = WM_USER + 10
   WM_APP_ONBOARD* = WM_USER + 11
+  WM_APP_SETTINGS_LOADED* = WM_USER + 12
 
   # Context menu command IDs
   MenuConnect = 1001'u64
@@ -40,13 +42,52 @@ const
   MenuStop = 1009'u64
   MenuExit = 1010'u64
 
+  # Inline picker popup menu bases inside Settings tab
+  PickOrgBase = 5000'u64
+  PickBillBase = 5200'u64
+  PickProjBase = 5400'u64
+  PickRegionBase = 5800'u64
+
   FpsPresets* = [0.2, 1.0, 4.0, 30.0, 60.0]
+  RegionPresets* = ["us-central1", "us-east4", "europe-west4", "asia-southeast1", "global"]
 
 type
-  HitZone = enum
-    hzNone
-    hzIcon
-    hzMic
+  DrawerTab = enum
+    dtActivity
+    dtSettings
+
+  UiElemId = enum
+    elNone
+    elIcon
+    elMic
+    elTabActivity
+    elTabSettings
+    elCircleConnect
+    elCirclePin
+    elCircleCollapse
+    # Activity tab pills
+    elActVision
+    elActControl
+    elActEarly
+    elActFps
+    elActMonitor
+    elActStop
+    # Settings tab custom rounded controls
+    elSetSignIn
+    elSetRefresh
+    elSetModeVertex
+    elSetModeApiKey
+    elSetOrg
+    elSetBilling
+    elSetProject
+    elSetRegion
+    elSetMic
+    elSetRunCmd
+    elSetSave
+
+  HitElem = object
+    id: UiElemId
+    rect: RECT
 
   LogEntry = object
     kind: LogKind
@@ -56,8 +97,11 @@ type
   AppUi* = ref object
     hwnd*: HWND
     hEdit*: HWND
+    hSettingsEdit*: HWND
     hEditFont*: HFONT
+    hSmallEditFont*: HFONT
     hEditBrush*: HBRUSH
+    hSetEditBrush*: HBRUSH
     hAppIcon*: HICON
     hOverlay*: HWND
     overlayPhase*: int32
@@ -76,13 +120,17 @@ type
 
     alwaysOnTop*: bool
     drawerOpen*: bool
+    activeTab*: DrawerTab
     showUsageBadge*: bool
     billingSnapshot*: UsageSnapshot
     mics*: seq[MicDevice]
-    hovered*: HitZone
+
+    hovered*: UiElemId
+    hitElems*: seq[HitElem]
     iconRect*: RECT
     micRect*: RECT
     animPhase*: float32
+    scrollOffset*: int
     connecting*: Atomic[bool]
 
     # Icon drag vs click tracking
@@ -92,6 +140,31 @@ type
     logLock*: Lock
     logs*: seq[LogEntry]
     lastCue*: string
+
+    # Settings tab async gcloud discovery & command execution
+    settingsLock*: Lock
+    orgs*: seq[GCloudOrg]
+    billings*: seq[GCloudBillingAccount]
+    projects*: seq[GCloudProject]
+    settingsStatus*: string
+    settingsCmdOut*: string
+    settingsPendingCmd*: string
+    settingsLoaded*: bool
+    settingsBusy*: Atomic[bool]
+    settingsWorkerMode*: int32 ## 0=refresh, 1=signin, 2=runcmd
+    settingsThread*: Thread[AppUi]
+    settingsThreadActive*: bool
+
+    # Draft settings state while editing inside Settings tab
+    draftBackend*: string
+    draftOrgId*: string
+    draftOrgLabel*: string
+    draftBillId*: string
+    draftBillName*: string
+    draftProject*: string
+    draftLocation*: string
+    draftApiKey*: string
+    draftCmd*: string
 
     authLock*: Lock
     authInitThread*: Thread[AppUi]
@@ -104,7 +177,8 @@ var gApp*: AppUi
 # ---- GDI+ Drawing Helpers ----
 
 proc addRoundedRect(path: GpPath, x, y, w, h, r: cfloat) =
-  let d = r * 2.0'f32
+  let rr = min(r, min(w, h) * 0.5'f32)
+  let d = rr * 2.0'f32
   discard GdipAddPathArc(path, x, y, d, d, 180.0, 90.0)
   discard GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0)
   discard GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0)
@@ -131,6 +205,18 @@ proc strokeRoundRect(g: GpGraphics, x, y, w, h, r: cfloat, color: uint32, width:
       discard GdipDeletePen(pen)
     discard GdipDeletePath(path)
 
+proc fillCircle(g: GpGraphics, cx, cy, r: cfloat, color: uint32) =
+  var brush: GpSolidFill = nil
+  if GdipCreateSolidFill(color, addr brush) == 0 and brush != nil:
+    discard GdipFillEllipse(g, brush, cx - r, cy - r, r * 2.0, r * 2.0)
+    discard GdipDeleteBrush(brush)
+
+proc strokeCircle(g: GpGraphics, cx, cy, r: cfloat, color: uint32, width: cfloat = 1.0'f32) =
+  var pen: GpPen = nil
+  if GdipCreatePen1(color, width, UnitPixel, addr pen) == 0 and pen != nil:
+    discard GdipDrawEllipse(g, pen, cx - r, cy - r, r * 2.0, r * 2.0)
+    discard GdipDeletePen(pen)
+
 proc drawTextGdip(g: GpGraphics, text: string, x, y, w, h: cfloat,
                   size: cfloat, color: uint32, bold = false,
                   hAlign = StringAlignmentNear, vAlign = StringAlignmentCenter) =
@@ -155,7 +241,6 @@ proc drawTextGdip(g: GpGraphics, text: string, x, y, w, h: cfloat,
 
   discard GdipSetStringFormatAlign(fmt, hAlign)
   discard GdipSetStringFormatLineAlign(fmt, vAlign)
-  discard GdipSetStringFormatFlags(fmt, 0x00005000'i32) # NoWrap | NoClip
   discard GdipSetStringFormatTrimming(fmt, StringTrimmingEllipsisCharacter)
 
   var brush: GpSolidFill = nil
@@ -166,8 +251,6 @@ proc drawTextGdip(g: GpGraphics, text: string, x, y, w, h: cfloat,
     discard GdipDeleteBrush(brush)
 
 proc hasImpactGlyphs(s: string): bool =
-  ## Impact on Windows covers ASCII plus €, £, ¥; other Unicode currency symbols (₹, ₩, ₺, ฿, etc.)
-  ## need Segoe UI fallback for the symbol while keeping Impact for the digits.
   for c in s:
     if ord(c) >= 128:
       return false
@@ -177,7 +260,6 @@ proc drawTextTight(g: GpGraphics, text: string, x, y, w, h: cfloat,
                    size: cfloat, color: uint32,
                    hAlign = StringAlignmentCenter, vAlign = StringAlignmentCenter,
                    fontName = "Impact", bold = false) =
-  ## Draws condensed tight-tracking text using GenericTypographic format (0px extra side/height padding).
   if text.len == 0:
     return
   let fnW = toWide(fontName)
@@ -245,7 +327,6 @@ proc measureTightWidth(g: GpGraphics, text: string, size: cfloat, fontName = "Im
 
 proc drawCurrencyTight(g: GpGraphics, cfg: SpacefallConfig, code: string, usdAmount: float64,
                        x, y, w, h, size: cfloat, color: uint32) =
-  ## Draws currency with Impact digits and Segoe UI fallback for Unicode symbols like ₹/₩/₺.
   let c = findCurrency(code)
   let rate = if c.code == "INR": cfg.usdToInr else: c.perUsd
   let val = usdAmount * rate
@@ -265,54 +346,26 @@ proc drawCurrencyTight(g: GpGraphics, cfg: SpacefallConfig, code: string, usdAmo
     drawTextTight(g, numStr, startX + symW, y, numW + 2.0, h, size, color,
       hAlign = StringAlignmentNear, vAlign = StringAlignmentCenter, fontName = "Impact", bold = false)
 
-# ---- Spacefall Vector Emblem & Mic Icon ----
+# ---- Spacefall Vector Emblem & Mic Icon & Circle Tool Icons ----
 
 proc drawSpacefallIcon(g: GpGraphics, cx, cy, radius: cfloat, accent: uint32, pulse: cfloat, hovered: bool) =
-  ## Draws the minimalist Spacefall orbital emblem on the left of the titlebar.
-  # Soft ambient halo
   let haloR = radius + 3.0'f32 + pulse * 3.5'f32
-  var haloBrush: GpSolidFill = nil
   let haloAlpha = if hovered: 0x44000000'u32 else: 0x2A000000'u32
-  if GdipCreateSolidFill((accent and 0x00FFFFFF'u32) or haloAlpha, addr haloBrush) == 0:
-    discard GdipFillEllipse(g, haloBrush, cx - haloR, cy - haloR, haloR * 2.0, haloR * 2.0)
-    discard GdipDeleteBrush(haloBrush)
+  fillCircle(g, cx, cy, haloR, (accent and 0x00FFFFFF'u32) or haloAlpha)
+  fillCircle(g, cx, cy, radius, ARGB(255, 18, 23, 36))
+  strokeCircle(g, cx, cy, radius - 1.0, accent, 2.0'f32)
 
-  # Dark medallion base
-  var baseBrush: GpSolidFill = nil
-  if GdipCreateSolidFill(ARGB(255, 18, 23, 36), addr baseBrush) == 0:
-    discard GdipFillEllipse(g, baseBrush, cx - radius, cy - radius, radius * 2.0, radius * 2.0)
-    discard GdipDeleteBrush(baseBrush)
-
-  # Outer glowing ring
-  var ringPen: GpPen = nil
-  if GdipCreatePen1(accent, 2.0'f32, UnitPixel, addr ringPen) == 0:
-    discard GdipDrawEllipse(g, ringPen, cx - radius + 1.0, cy - radius + 1.0, (radius - 1.0) * 2.0, (radius - 1.0) * 2.0)
-    discard GdipDeletePen(ringPen)
-
-  # Inner orbital arc (Spacefall sweep)
   var arcPen: GpPen = nil
   if GdipCreatePen1(ARGB(235, 224, 242, 254), 1.7'f32, UnitPixel, addr arcPen) == 0:
     let ir = radius * 0.56'f32
     discard GdipDrawArc(g, arcPen, cx - ir, cy - ir, ir * 2.0, ir * 2.0, 210.0, 210.0)
     discard GdipDeletePen(arcPen)
 
-  # Radiant center spark / core
   let coreR = 3.6'f32 + pulse * 1.4'f32
-  var coreBrush: GpSolidFill = nil
-  if GdipCreateSolidFill(accent, addr coreBrush) == 0:
-    discard GdipFillEllipse(g, coreBrush, cx - coreR, cy - coreR, coreR * 2.0, coreR * 2.0)
-    discard GdipDeleteBrush(coreBrush)
-
-  # Tiny falling star satellite dot on the upper-right orbit
-  var dotBrush: GpSolidFill = nil
-  if GdipCreateSolidFill(ARGB(255, 255, 255, 255), addr dotBrush) == 0:
-    let dx = cx + radius * 0.42'f32
-    let dy = cy - radius * 0.42'f32
-    discard GdipFillEllipse(g, dotBrush, dx - 1.6, dy - 1.6, 3.2, 3.2)
-    discard GdipDeleteBrush(dotBrush)
+  fillCircle(g, cx, cy, coreR, accent)
+  fillCircle(g, cx + radius * 0.42'f32, cy - radius * 0.42'f32, 1.6, ARGB(255, 255, 255, 255))
 
 proc drawMicIcon(g: GpGraphics, cx, cy: cfloat, live, muted, hovered: bool, micLevel: float32) =
-  ## Draws a crisp minimalist microphone button on the right of the titlebar.
   let btnR = 17.0'f32
   let bgColor =
     if live and not muted:
@@ -322,18 +375,10 @@ proc drawMicIcon(g: GpGraphics, cx, cy: cfloat, live, muted, hovered: bool, micL
     else:
       if hovered: ARGB(255, 34, 42, 62) else: ARGB(255, 22, 28, 42)
 
-  # Subtle live mic pulse ring
   if live and not muted and micLevel > 0.03'f32:
-    let pr = btnR + 2.0'f32 + micLevel * 6.0'f32
-    var pBrush: GpSolidFill = nil
-    if GdipCreateSolidFill(ARGB(70, 45, 212, 191), addr pBrush) == 0:
-      discard GdipFillEllipse(g, pBrush, cx - pr, cy - pr, pr * 2.0, pr * 2.0)
-      discard GdipDeleteBrush(pBrush)
+    fillCircle(g, cx, cy, btnR + 2.0'f32 + micLevel * 6.0'f32, ARGB(70, 45, 212, 191))
 
-  var bgBrush: GpSolidFill = nil
-  if GdipCreateSolidFill(bgColor, addr bgBrush) == 0:
-    discard GdipFillEllipse(g, bgBrush, cx - btnR, cy - btnR, btnR * 2.0, btnR * 2.0)
-    discard GdipDeleteBrush(bgBrush)
+  fillCircle(g, cx, cy, btnR, bgColor)
 
   let strokeCol =
     if live and not muted: ARGB(255, 255, 255, 255)
@@ -341,12 +386,7 @@ proc drawMicIcon(g: GpGraphics, cx, cy: cfloat, live, muted, hovered: bool, micL
     elif hovered: ARGB(255, 240, 246, 255)
     else: ARGB(255, 176, 190, 214)
 
-  # Mic capsule (rounded pill centered slightly above cy)
-  let capW = 6.6'f32
-  let capH = 11.0'f32
-  fillRoundRect(g, cx - capW * 0.5, cy - 8.5, capW, capH, 3.2, strokeCol)
-
-  # Mic cradle arc + stem + base
+  fillRoundRect(g, cx - 3.3, cy - 8.5, 6.6, 11.0, 3.2, strokeCol)
   var pen: GpPen = nil
   if GdipCreatePen1(strokeCol, 1.7'f32, UnitPixel, addr pen) == 0:
     discard GdipDrawArc(g, pen, cx - 6.2, cy - 6.5, 12.4, 11.5, 0.0, 180.0)
@@ -354,50 +394,118 @@ proc drawMicIcon(g: GpGraphics, cx, cy: cfloat, live, muted, hovered: bool, micL
     discard GdipDrawLine(g, pen, cx - 3.8, cy + 8.6, cx + 3.8, cy + 8.6)
     discard GdipDeletePen(pen)
 
-  # Diagonal mute slash when muted during live session
   if live and muted:
     var slashPen: GpPen = nil
     if GdipCreatePen1(ARGB(255, 251, 113, 133), 2.0'f32, UnitPixel, addr slashPen) == 0:
       discard GdipDrawLine(g, slashPen, cx - 8.0, cy - 8.0, cx + 8.0, cy + 8.0)
       discard GdipDeletePen(slashPen)
 
+proc drawCircleBtn(g: GpGraphics, rc: RECT, active, danger, hovered: bool, glyph: string) =
+  let cx = cfloat(rc.left + rc.right) * 0.5'f32
+  let cy = cfloat(rc.top + rc.bottom) * 0.5'f32
+  let r = cfloat(rc.right - rc.left) * 0.5'f32
+  var bg = if hovered: ARGB(255, 34, 44, 66) else: ARGB(255, 21, 28, 44)
+  var border = if hovered: ARGB(255, 90, 112, 154) else: ARGB(255, 44, 56, 82)
+  var fg = if hovered: ARGB(255, 242, 248, 255) else: ARGB(255, 168, 184, 214)
+  if danger:
+    bg = if hovered: ARGB(255, 185, 24, 64) else: ARGB(255, 108, 22, 46)
+    border = ARGB(255, 244, 63, 94)
+    fg = ARGB(255, 255, 232, 238)
+  elif active:
+    bg = if hovered: ARGB(255, 24, 88, 92) else: ARGB(255, 17, 66, 72)
+    border = ARGB(255, 45, 212, 191)
+    fg = ARGB(255, 198, 250, 244)
+
+  fillCircle(g, cx, cy, r, bg)
+  strokeCircle(g, cx, cy, r - 0.5, border, 1.0)
+  drawTextGdip(g, glyph, cfloat(rc.left), cfloat(rc.top), cfloat(rc.right - rc.left),
+    cfloat(rc.bottom - rc.top), 12.0, fg, bold = true, hAlign = StringAlignmentCenter)
+
+proc drawPillBtn(g: GpGraphics, rc: RECT, label: string, active = false, primary = false,
+                 danger = false, hovered = false, accentColor: uint32 = ARGB(255, 45, 212, 191)) =
+  let x = cfloat(rc.left)
+  let y = cfloat(rc.top)
+  let w = cfloat(rc.right - rc.left)
+  let h = cfloat(rc.bottom - rc.top)
+  let rad = h * 0.5'f32
+
+  var bg = if hovered: ARGB(255, 32, 42, 64) else: ARGB(255, 21, 27, 42)
+  var border = if hovered: ARGB(255, 84, 104, 146) else: ARGB(255, 44, 56, 82)
+  var fg = if hovered: ARGB(255, 242, 248, 255) else: ARGB(255, 178, 192, 218)
+
+  if primary:
+    bg = if hovered: ARGB(255, 24, 196, 176) else: ARGB(255, 14, 152, 138)
+    border = ARGB(255, 94, 234, 212)
+    fg = ARGB(255, 255, 255, 255)
+  elif danger:
+    bg = if hovered: ARGB(255, 190, 24, 66) else: ARGB(255, 112, 24, 48)
+    border = ARGB(255, 244, 63, 94)
+    fg = ARGB(255, 255, 232, 238)
+  elif active:
+    bg = if hovered: ARGB(255, 28, 46, 70) else: ARGB(255, 22, 36, 56)
+    border = accentColor
+    fg = ARGB(255, 232, 246, 255)
+
+  fillRoundRect(g, x, y, w, h, rad, bg)
+  strokeRoundRect(g, x, y, w, h, rad, border, 1.0)
+  drawTextGdip(g, label, x + 6.0, y, w - 12.0, h, 11.0, fg, bold = (primary or active or danger),
+    hAlign = StringAlignmentCenter)
+
+proc drawSelectorRow(g: GpGraphics, rc: RECT, title, value: string, hovered: bool, labelW: cfloat = 102.0) =
+  let x = cfloat(rc.left)
+  let y = cfloat(rc.top)
+  let w = cfloat(rc.right - rc.left)
+  let h = cfloat(rc.bottom - rc.top)
+  let bg = if hovered: ARGB(255, 26, 34, 52) else: ARGB(255, 19, 25, 40)
+  let border = if hovered: ARGB(255, 45, 212, 191) else: ARGB(255, 42, 54, 80)
+  fillRoundRect(g, x, y, w, h, 12.0, bg)
+  strokeRoundRect(g, x, y, w, h, 12.0, border, 1.0)
+  drawTextGdip(g, title, x + 12.0, y, labelW, h, 10.5, ARGB(255, 132, 148, 180), bold = true)
+  drawTextGdip(g, value, x + 12.0 + labelW, y, max(20.0'f32, w - 36.0 - labelW), h, 11.5, ARGB(255, 234, 242, 255))
+  drawTextGdip(g, "v", x + w - 24.0, y, 16.0, h, 10.5, ARGB(255, 120, 140, 176), bold = true, hAlign = StringAlignmentCenter)
+
 proc createAppWindowIcon(): HICON =
-  ## Synthesizes a native 32x32 Win32 HICON matching the Spacefall emblem.
   let sz = 32'i32
   let hScreenDC = GetDC(nil)
-  if hScreenDC == nil:
-    return nil
+  if hScreenDC == nil: return nil
   defer: discard ReleaseDC(nil, hScreenDC)
-
   let hMemDC = CreateCompatibleDC(hScreenDC)
   let hColorBmp = CreateCompatibleBitmap(hScreenDC, sz, sz)
   let hMaskBmp = CreateCompatibleBitmap(hScreenDC, sz, sz)
   let oldBmp = SelectObject(hMemDC, hColorBmp)
-
   var g: GpGraphics = nil
   if GdipCreateFromHDC(hMemDC, addr g) == 0 and g != nil:
     discard GdipSetSmoothingMode(g, SmoothingModeAntiAlias)
     discard GdipGraphicsClear(g, ARGB(255, 12, 16, 26))
     drawSpacefallIcon(g, 16.0, 16.0, 13.0, ARGB(255, 45, 212, 191), 0.2, false)
     discard GdipDeleteGraphics(g)
-
   discard SelectObject(hMemDC, oldBmp)
   discard DeleteDC(hMemDC)
-
   var ii: ICONINFO
   ii.fIcon = 1
-  ii.xHotspot = 0
-  ii.yHotspot = 0
   ii.hbmMask = hMaskBmp
   ii.hbmColor = hColorBmp
   result = CreateIconIndirect(addr ii)
   discard DeleteObject(hColorBmp)
   discard DeleteObject(hMaskBmp)
 
-# ---- Logging & Placeholder Cue ----
+# ---- Logging & Monitor Helpers ----
 
 proc pad2(v: uint16): string {.inline.} =
   if v < 10'u16: "0" & $v else: $v
+
+proc uiNowMs(): int64 {.inline.} =
+  int64(epochTime() * 1000.0)
+
+proc watchMonitorFullName(app: AppUi): string {.inline.} =
+  if app.watchMonitor.displayName.len > 0: app.watchMonitor.displayName
+  else: app.watchMonitor.name
+
+proc updateWindowTitle(app: AppUi) =
+  if app.hwnd == nil: return
+  let monTitle = app.watchMonitorFullName()
+  let titleW = toWide("Spacefall — " & monTitle & " (" & app.watchMonitor.name & ")")
+  discard SetWindowTextW(app.hwnd, addr titleW[0])
 
 proc appendLog*(app: AppUi, kind: LogKind, msg: string) {.gcsafe.} =
   var st: SYSTEMTIME
@@ -413,9 +521,9 @@ proc appendLog*(app: AppUi, kind: LogKind, msg: string) {.gcsafe.} =
         app.logs.add(LogEntry(kind: kind, text: msg, ts: stamp))
     else:
       app.logs.add(LogEntry(kind: kind, text: msg, ts: stamp))
-    if app.logs.len > 80:
+    if app.logs.len > 120:
       app.logs.delete(0)
-    # Keep a concise live status cue for the minimal single-bar placeholder
+    app.scrollOffset = 0
     case kind
     of lkError: app.lastCue = "Error: " & msg
     of lkTool: app.lastCue = "Action: " & msg
@@ -425,25 +533,9 @@ proc appendLog*(app: AppUi, kind: LogKind, msg: string) {.gcsafe.} =
   if app.hwnd != nil:
     discard PostMessageW(app.hwnd, WM_APP_UPDATE, 0, 0)
 
-proc uiNowMs(): int64 {.inline.} =
-  int64(epochTime() * 1000.0)
-
-proc watchMonitorFullName(app: AppUi): string {.inline.} =
-  if app.watchMonitor.displayName.len > 0: app.watchMonitor.displayName
-  else: app.watchMonitor.name
-
-proc updateWindowTitle(app: AppUi) =
-  if app.hwnd == nil:
-    return
-  let monTitle = app.watchMonitorFullName()
-  let titleW = toWide("Spacefall — " & monTitle & " (" & app.watchMonitor.name & ")")
-  discard SetWindowTextW(app.hwnd, addr titleW[0])
-
 # ---- Marching Ants Red Monitor Border Overlay ----
 
 proc drawMarchingAntsBorder(hdc: HDC, w, h, phase: int32) =
-  ## Draws a crisp 6px marching-ants red dashed border around the monitor perimeter
-  ## on a color-keyed transparent background (RGB(1, 0, 1)).
   let keyBrush = CreateSolidBrush(RGB(1, 0, 1))
   let redBrush = CreateSolidBrush(RGB(255, 34, 56))
   let brightBrush = CreateSolidBrush(RGB(255, 160, 170))
@@ -462,44 +554,32 @@ proc drawMarchingAntsBorder(hdc: HDC, w, h, phase: int32) =
     Period = Dash + Gap
 
   proc drawDashRect(x1, y1, x2, y2: int32, horiz: bool) =
-    var r = RECT(
-      left: max(0'i32, x1),
-      top: max(0'i32, y1),
-      right: min(w, x2),
-      bottom: min(h, y2)
-    )
+    var r = RECT(left: max(0'i32, x1), top: max(0'i32, y1), right: min(w, x2), bottom: min(h, y2))
     if r.right > r.left and r.bottom > r.top:
       discard FillRect(hdc, addr r, redBrush)
-      # Crisp 1px inner highlight for visibility on dark & light wallpapers
       var hi = r
-      if horiz:
-        hi.bottom = min(r.bottom, r.top + 1)
-      else:
-        hi.right = min(r.right, r.left + 1)
+      if horiz: hi.bottom = min(r.bottom, r.top + 1)
+      else: hi.right = min(r.right, r.left + 1)
       discard FillRect(hdc, addr hi, brightBrush)
 
-  # Top edge: marches left -> right
   let offTop = ((phase mod Period) + Period) mod Period
   var x = offTop - Period
   while x < w:
     drawDashRect(x, 0, x + Dash, Border, true)
     x += Period
 
-  # Right edge: marches top -> bottom (continuous from top-right corner)
   let offRight = (((phase - w) mod Period) + Period) mod Period
   var y = offRight - Period
   while y < h:
     drawDashRect(w - Border, y, w, y + Dash, false)
     y += Period
 
-  # Bottom edge: marches right -> left (continuous from bottom-right corner)
   let offBottom = (((phase - (w + h)) mod Period) + Period) mod Period
   var bx = w - offBottom + Period
   while bx > -Period:
     drawDashRect(bx - Dash, h - Border, bx, h, true)
     bx -= Period
 
-  # Left edge: marches bottom -> top (continuous from bottom-left corner)
   let offLeft = (((phase - (w * 2 + h)) mod Period) + Period) mod Period
   var by = h - offLeft + Period
   while by > -Period:
@@ -508,16 +588,14 @@ proc drawMarchingAntsBorder(hdc: HDC, w, h, phase: int32) =
 
 proc overlayWndProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM): LRESULT {.stdcall.} =
   case msg
-  of WM_ERASEBKGND:
-    return 1
+  of WM_ERASEBKGND: return 1
   of WM_TIMER:
     if wParam == TimerOverlayId and gApp != nil:
       gApp.overlayPhase = (gApp.overlayPhase + 4) mod 4400
       if uiNowMs() >= gApp.overlayEndMs:
         discard KillTimer(hwnd, TimerOverlayId)
         discard DestroyWindow(hwnd)
-        if gApp.hOverlay == hwnd:
-          gApp.hOverlay = nil
+        if gApp.hOverlay == hwnd: gApp.hOverlay = nil
         return 0
       discard InvalidateRect(hwnd, nil, 0)
     return 0
@@ -538,14 +616,12 @@ proc overlayWndProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM): LRES
     discard EndPaint(hwnd, addr ps)
     return 0
   of WM_DESTROY:
-    if gApp != nil and gApp.hOverlay == hwnd:
-      gApp.hOverlay = nil
+    if gApp != nil and gApp.hOverlay == hwnd: gApp.hOverlay = nil
     return 0
   else:
     return DefWindowProcW(hwnd, msg, wParam, lParam)
 
 proc showMonitorHighlight*(app: AppUi, mon: MonitorInfo) =
-  ## Shows a click-through red marching-ants border around `mon` for ~3 seconds.
   if app.hOverlay != nil:
     discard KillTimer(app.hOverlay, TimerOverlayId)
     discard DestroyWindow(app.hOverlay)
@@ -560,17 +636,29 @@ proc showMonitorHighlight*(app: AppUi, mon: MonitorInfo) =
   app.overlayEndMs = uiNowMs() + OverlayDurationMs
   app.hOverlay = CreateWindowExW(
     WS_EX_TOPMOST or WS_EX_TOOLWINDOW or WS_EX_NOACTIVATE or WS_EX_TRANSPARENT or WS_EX_LAYERED,
-    addr clsW[0],
-    addr titleW[0],
-    WS_POPUP or WS_VISIBLE,
-    rc.left, rc.top, rc.width, rc.height,
-    nil, nil, hInst, nil
+    addr clsW[0], addr titleW[0], WS_POPUP or WS_VISIBLE,
+    rc.left, rc.top, rc.width, rc.height, nil, nil, hInst, nil
   )
   if app.hOverlay != nil:
     discard SetLayeredWindowAttributes(app.hOverlay, RGB(1, 0, 1), 0, LWA_COLORKEY)
     discard SetWindowPos(app.hOverlay, HWND_TOPMOST, rc.left, rc.top, rc.width, rc.height, SWP_NOACTIVATE or SWP_SHOWWINDOW)
     discard SetTimer(app.hOverlay, TimerOverlayId, 33, nil)
     discard InvalidateRect(app.hOverlay, nil, 0)
+
+# ---- Persistence & Settings Draft Sync ----
+
+proc getEditText(h: HWND): string =
+  if h == nil: return ""
+  let n = GetWindowTextLengthW(h)
+  if n <= 0: return ""
+  var buf = newSeq[uint16](n + 2)
+  let got = GetWindowTextW(h, addr buf[0], n + 1)
+  if got > 0: fromWide(buf[0 ..< got]).strip() else: ""
+
+proc setEditText(h: HWND, s: string) =
+  if h == nil: return
+  let w = toWide(s)
+  discard SetWindowTextW(h, addr w[0])
 
 proc persistHudState(app: AppUi) =
   if app.hwnd != nil:
@@ -588,9 +676,134 @@ proc persistHudState(app: AppUi) =
     app.cfg.earlyActionEnabled = app.client.earlyActionOn.load()
   saveConfig(app.cfg)
 
+proc buildDraftCommand(app: AppUi): string =
+  var parts: seq[string] = @[]
+  if app.draftProject.len > 0:
+    parts.add("gcloud config set project " & app.draftProject)
+  if app.draftProject.len > 0 and app.draftBillId.len > 0:
+    parts.add("gcloud billing projects link " & app.draftProject & " --billing-account=" & app.draftBillId)
+  if app.draftProject.len > 0:
+    parts.add("gcloud services enable aiplatform.googleapis.com --project=" & app.draftProject)
+  if parts.len == 0:
+    return "gcloud auth login --launch-browser"
+  return parts.join(" && ")
+
+proc syncSettingsEditBox(app: AppUi) =
+  if app.hSettingsEdit == nil: return
+  if app.draftBackend == "apikey":
+    setEditText(app.hSettingsEdit, app.draftApiKey)
+  else:
+    setEditText(app.hSettingsEdit, app.draftCmd)
+
+proc initDraftFromConfig(app: AppUi) =
+  app.draftBackend = if app.cfg.backend == "apikey": "apikey" else: "vertex"
+  app.draftOrgId = app.cfg.organizationId
+  app.draftOrgLabel = if app.cfg.organizationId.len > 0: app.cfg.organizationId else: "(Personal / No Organization)"
+  app.draftBillId = app.cfg.billingAccountId
+  app.draftBillName = app.cfg.billingAccountName
+  app.draftProject = app.cfg.project
+  app.draftLocation = if app.cfg.location.len > 0: app.cfg.location else: "us-central1"
+  app.draftApiKey = app.cfg.apiKey
+  app.draftCmd = app.buildDraftCommand()
+  app.syncSettingsEditBox()
+
+proc settingsWorkerProc(app: AppUi) {.thread.} =
+  let mode = app.settingsWorkerMode
+  if mode == 1:
+    let bin = findGCloudBin()
+    let signRes = signInWithGoogleBrowser(bin)
+    withLock(app.settingsLock):
+      app.settingsCmdOut = signRes.output
+      app.settingsStatus = if signRes.ok: "Signed in — loading accounts..." else: "Sign-in failed: " & signRes.output
+    if app.hwnd != nil:
+      discard PostMessageW(app.hwnd, WM_APP_SETTINGS_LOADED, 0, 0)
+
+  if mode == 0 or mode == 1:
+    let a = initGCloudAuth()
+    let orgs = listOrganizations(a.gcloudBin)
+    let bills = listBillingAccounts(a.gcloudBin)
+    let projs = listProjects(a.gcloudBin)
+    withLock(app.authLock):
+      app.auth = a
+    withLock(app.settingsLock):
+      app.orgs = orgs
+      app.billings = bills
+      app.projects = projs
+      app.settingsLoaded = true
+      if a.account.len > 0:
+        app.settingsStatus = a.account & "  (" & $bills.len & " billing, " & $projs.len & " projects)"
+      elif a.gcloudBin.len == 0:
+        app.settingsStatus = "gcloud not found — switch to API Key mode"
+      else:
+        app.settingsStatus = "Click 'Sign in with Google' or switch to API Key"
+    app.settingsBusy.store(false)
+    if app.hwnd != nil:
+      discard PostMessageW(app.hwnd, WM_APP_SETTINGS_LOADED, 1, 0)
+  elif mode == 2:
+    var cmd = ""
+    withLock(app.settingsLock):
+      cmd = app.settingsPendingCmd
+    let res = runShellCmd(cmd)
+    withLock(app.settingsLock):
+      let pfx = if res.ok: "[OK] " else: "[ERR] "
+      app.settingsCmdOut = pfx & res.output
+    app.settingsBusy.store(false)
+    if app.hwnd != nil:
+      discard PostMessageW(app.hwnd, WM_APP_SETTINGS_LOADED, 0, 0)
+
+proc startSettingsWorker(app: AppUi, mode: int32) =
+  if app.settingsBusy.load(): return
+  if app.settingsThreadActive:
+    joinThread(app.settingsThread)
+    app.settingsThreadActive = false
+  app.settingsBusy.store(true)
+  app.settingsWorkerMode = mode
+  withLock(app.settingsLock):
+    if mode == 0: app.settingsStatus = "Refreshing Google Cloud orgs, billing & projects..."
+    elif mode == 1: app.settingsStatus = "Opening browser for Google Sign-In callback..."
+    elif mode == 2: app.settingsCmdOut = "Running setup command..."
+  createThread(app.settingsThread, settingsWorkerProc, app)
+  app.settingsThreadActive = true
+  discard InvalidateRect(app.hwnd, nil, 0)
+
+proc applyDraftSettings(app: AppUi) =
+  if app.hSettingsEdit != nil:
+    let boxVal = getEditText(app.hSettingsEdit)
+    if app.draftBackend == "apikey":
+      app.draftApiKey = boxVal
+    else:
+      app.draftCmd = boxVal
+
+  app.cfg.backend = app.draftBackend
+  app.cfg.organizationId = app.draftOrgId
+  app.cfg.billingAccountId = app.draftBillId
+  app.cfg.billingAccountName = app.draftBillName
+  app.cfg.project = app.draftProject
+  app.cfg.location = if app.draftLocation.len > 0: app.draftLocation else: "us-central1"
+  app.cfg.apiKey = app.draftApiKey
+  if app.cfg.backend == "apikey" and app.cfg.model == "gemini-live-2.5-flash-native-audio":
+    app.cfg.model = "gemini-2.5-flash-native-audio-preview-12-2025"
+  elif app.cfg.backend == "vertex" and app.cfg.model == "gemini-2.5-flash-native-audio-preview-12-2025":
+    app.cfg.model = "gemini-live-2.5-flash-native-audio"
+
+  app.persistHudState()
+  if app.client != nil:
+    if app.client.running.load():
+      app.client.disconnect()
+    app.client.cfg = app.cfg
+    withLock(app.authLock):
+      app.client.auth = app.auth
+    app.client.setFps(app.cfg.fps)
+  withLock(app.settingsLock):
+    app.settingsCmdOut = "Saved to " & userConfigPath()
+  app.appendLog(lkSystem, "Settings saved (" &
+    (if app.cfg.backend == "apikey": "API Key" else: app.cfg.project & " / " & app.cfg.billingAccountId) & ")")
+  discard InvalidateRect(app.hwnd, nil, 0)
+
+# ---- Monitor Switching & Placeholder ----
+
 proc selectWatchMonitor*(app: AppUi, idx: int) =
-  if app.monitors.len == 0:
-    return
+  if app.monitors.len == 0: return
   let clamped = ((idx mod app.monitors.len) + app.monitors.len) mod app.monitors.len
   app.watchMonitor = app.monitors[clamped]
   app.client.autoState.targetMonitor = app.watchMonitor.bounds
@@ -644,7 +857,7 @@ proc getPlaceholderCue(app: AppUi): string =
   else:
     return "Ask Spacefall [" & monName & "]..."
 
-# ---- Background Workers ----
+# ---- Background Connect & Auth Workers ----
 
 proc connectWorker(app: AppUi) {.thread.} =
   let res = app.client.connect()
@@ -666,8 +879,7 @@ proc startConnect*(app: AppUi) =
   app.connectThreadActive = true
 
 proc toggleConnect*(app: AppUi) =
-  if app.connecting.load():
-    return
+  if app.connecting.load(): return
   if app.client != nil and app.client.running.load():
     app.client.disconnect()
     app.appendLog(lkSystem, "Disconnected.")
@@ -695,45 +907,32 @@ proc authInitWorker(app: AppUi) {.thread.} =
     discard PostMessageW(app.hwnd, WM_APP_UPDATE, 0, 0)
 
 proc submitInputText*(app: AppUi) =
-  if app.hEdit == nil:
-    return
-  let n = GetWindowTextLengthW(app.hEdit)
-  if n <= 0:
-    return
-  var buf = newSeq[uint16](n + 2)
-  let got = GetWindowTextW(app.hEdit, addr buf[0], n + 1)
-  if got > 0:
-    let txt = fromWide(buf[0 ..< got]).strip()
-    let emptyW = toWide("")
-    discard SetWindowTextW(app.hEdit, addr emptyW[0])
-    if txt.len > 0:
-      if app.client.running.load() and app.client.setupReady.load():
-        discard app.client.sendTextPrompt(txt)
-      else:
-        app.client.queuePrompt(txt)
-        app.startConnect()
+  if app.hEdit == nil: return
+  let txt = getEditText(app.hEdit)
+  if txt.len > 0:
+    setEditText(app.hEdit, "")
+    if app.client.running.load() and app.client.setupReady.load():
+      discard app.client.sendTextPrompt(txt)
+    else:
+      app.client.queuePrompt(txt)
+      app.startConnect()
 
-# ---- Layout & Geometry ----
+# ---- Billing, Currencies & Layout ----
 
 proc ptInRect(r: RECT, x, y: int32): bool {.inline.} =
   x >= r.left and x <= r.right and y >= r.top and y <= r.bottom
 
 proc formatCompactTokens(t: int64): string =
-  if t >= 1_000_000:
-    return formatFloat(float64(t) / 1_000_000.0, ffDecimal, 2) & "M"
-  elif t >= 1000:
-    return formatFloat(float64(t) / 1000.0, ffDecimal, 1) & "k"
-  else:
-    return $t
+  if t >= 1_000_000: formatFloat(float64(t) / 1_000_000.0, ffDecimal, 2) & "M"
+  elif t >= 1000: formatFloat(float64(t) / 1000.0, ffDecimal, 1) & "k"
+  else: $t
 
 proc refreshBillingSnapshot(app: AppUi) =
   if app.client != nil:
     app.billingSnapshot = app.client.getUsageSnapshot()
 
 proc usageBadgeWidth(app: AppUi): int32 =
-  ## Ultra-narrow width for stacked Impact currencies-over-tokens (1px L/R padding, 0px top/bottom margin).
-  if not app.showUsageBadge:
-    return 0'i32
+  if not app.showUsageBadge: return 0'i32
   let tokStr = formatCompactTokens(app.billingSnapshot.totalTokens) & "t"
   var maxLen = tokStr.len
   for code in app.cfg.activeCurrencies:
@@ -741,15 +940,11 @@ proc usageBadgeWidth(app: AppUi): int32 =
     let rate = if c.code == "INR": app.cfg.usdToInr else: c.perUsd
     let val = app.billingSnapshot.usd * rate
     let decs = if c.decimals >= 3 and val >= 0.10: 2 else: c.decimals
-    # Count visual glyph count (UTF-8 multi-byte symbols like ₹ count as 1 glyph)
     let glyphs = 1 + formatFloat(val, ffDecimal, decs).len
-    if glyphs > maxLen:
-      maxLen = glyphs
-  # Impact condensed glyphs are ~8px wide at 17-22px height + 1px L/R padding
+    if glyphs > maxLen: maxLen = glyphs
   return clamp(int32(maxLen * 8 + 8), 40'i32, 82'i32)
 
 proc toggleCurrencySelection(app: AppUi, code: string) =
-  ## Toggles currency in activeCurrencies (0, 1, or 2 max) and updates recentCurrencies.
   let up = code.toUpperAscii()
   var idx = -1
   for i, c in app.cfg.activeCurrencies:
@@ -760,43 +955,123 @@ proc toggleCurrencySelection(app: AppUi, code: string) =
     app.cfg.activeCurrencies.delete(idx)
   else:
     if app.cfg.activeCurrencies.len >= 2:
-      # Replace oldest active currency to enforce max 2
       app.cfg.activeCurrencies.delete(0)
     app.cfg.activeCurrencies.add(up)
 
-  # Move selected/toggled currency to the top of recentCurrencies (keep up to 6 recent)
   var rIdx = -1
   for i, c in app.cfg.recentCurrencies:
     if c == up:
       rIdx = i
       break
-  if rIdx >= 0:
-    app.cfg.recentCurrencies.delete(rIdx)
+  if rIdx >= 0: app.cfg.recentCurrencies.delete(rIdx)
   app.cfg.recentCurrencies.insert(up, 0)
   if app.cfg.recentCurrencies.len > 6:
     app.cfg.recentCurrencies.setLen(6)
-
   saveConfig(app.cfg)
 
 proc updateLayout*(app: AppUi, w, h: int32) =
   app.iconRect = RECT(left: 10, top: 10, right: 44, bottom: 44)
   app.micRect = RECT(left: w - 46, top: 10, right: w - 10, bottom: 44)
+  app.hitElems.setLen(0)
+  app.hitElems.add(HitElem(id: elIcon, rect: app.iconRect))
+  app.hitElems.add(HitElem(id: elMic, rect: app.micRect))
+
   if app.hEdit != nil:
     let editX = 56'i32
     let usageReserve = if app.showUsageBadge: app.usageBadgeWidth() + 6'i32 else: 0'i32
     let editW = max(80'i32, w - 56 - 56 - usageReserve)
     discard MoveWindow(app.hEdit, editX, 16, editW, 24, 1)
 
-proc toggleDrawer*(app: AppUi) =
-  app.drawerOpen = not app.drawerOpen
-  var rc: RECT
-  discard GetWindowRect(app.hwnd, addr rc)
-  let newH = if app.drawerOpen: BarHeight + DrawerHeight else: BarHeight
-  discard MoveWindow(app.hwnd, rc.left, rc.top, BarWidth, newH, 1)
+  if app.drawerOpen and h > BarHeight + 30:
+    # Segmented tab pills: ( Activity ) ( Settings )
+    app.hitElems.add(HitElem(id: elTabActivity, rect: RECT(left: 18, top: 64, right: 118, bottom: 92)))
+    app.hitElems.add(HitElem(id: elTabSettings, rect: RECT(left: 122, top: 64, right: 222, bottom: 92)))
+
+    # Right-side circle buttons on tab header
+    app.hitElems.add(HitElem(id: elCircleConnect, rect: RECT(left: w - 114, top: 64, right: w - 86, bottom: 92)))
+    app.hitElems.add(HitElem(id: elCirclePin, rect: RECT(left: w - 80, top: 64, right: w - 52, bottom: 92)))
+    app.hitElems.add(HitElem(id: elCircleCollapse, rect: RECT(left: w - 46, top: 64, right: w - 18, bottom: 92)))
+
+    if app.activeTab == dtActivity:
+      # Rounded quick-action pills + Stop circle
+      app.hitElems.add(HitElem(id: elActVision, rect: RECT(left: 18, top: 104, right: 104, bottom: 132)))
+      app.hitElems.add(HitElem(id: elActControl, rect: RECT(left: 110, top: 104, right: 204, bottom: 132)))
+      app.hitElems.add(HitElem(id: elActEarly, rect: RECT(left: 210, top: 104, right: 300, bottom: 132)))
+      app.hitElems.add(HitElem(id: elActFps, rect: RECT(left: 306, top: 104, right: 382, bottom: 132)))
+      app.hitElems.add(HitElem(id: elActMonitor, rect: RECT(left: 388, top: 104, right: 498, bottom: 132)))
+      app.hitElems.add(HitElem(id: elActStop, rect: RECT(left: w - 54, top: 104, right: w - 18, bottom: 132)))
+      if app.hSettingsEdit != nil:
+        discard ShowWindow(app.hSettingsEdit, 0) # SW_HIDE
+    else:
+      # Settings tab custom rounded controls
+      app.hitElems.add(HitElem(id: elSetSignIn, rect: RECT(left: w - 186, top: 102, right: w - 54, bottom: 130)))
+      app.hitElems.add(HitElem(id: elSetRefresh, rect: RECT(left: w - 46, top: 102, right: w - 18, bottom: 130)))
+
+      # Auth Mode segmented pills
+      app.hitElems.add(HitElem(id: elSetModeVertex, rect: RECT(left: 18, top: 138, right: 278, bottom: 166)))
+      app.hitElems.add(HitElem(id: elSetModeApiKey, rect: RECT(left: 284, top: 138, right: w - 18, bottom: 166)))
+
+      # Rounded selector cards
+      app.hitElems.add(HitElem(id: elSetOrg, rect: RECT(left: 18, top: 174, right: w - 18, bottom: 204)))
+      app.hitElems.add(HitElem(id: elSetBilling, rect: RECT(left: 18, top: 210, right: w - 18, bottom: 240)))
+      app.hitElems.add(HitElem(id: elSetProject, rect: RECT(left: 18, top: 246, right: 374, bottom: 276)))
+      app.hitElems.add(HitElem(id: elSetRegion, rect: RECT(left: 382, top: 246, right: w - 18, bottom: 276)))
+      app.hitElems.add(HitElem(id: elSetMic, rect: RECT(left: 18, top: 282, right: w - 18, bottom: 312)))
+
+      # Inline dark rounded input (Setup Command or API Key) + Run pill
+      app.hitElems.add(HitElem(id: elSetRunCmd, rect: RECT(left: w - 90, top: 320, right: w - 18, bottom: 348)))
+      if app.hSettingsEdit != nil:
+        discard ShowWindow(app.hSettingsEdit, SW_SHOW)
+        let editRight = if app.draftBackend == "apikey": w - 28 else: w - 98
+        discard MoveWindow(app.hSettingsEdit, 28, 325, max(120'i32, editRight - 28), 20, 1)
+
+      # Bottom Save pill
+      app.hitElems.add(HitElem(id: elSetSave, rect: RECT(left: w - 138, top: h - 42, right: w - 18, bottom: h - 12)))
+  else:
+    if app.hSettingsEdit != nil:
+      discard ShowWindow(app.hSettingsEdit, 0) # SW_HIDE
+
+proc openDrawerToTab*(app: AppUi, tab: DrawerTab) =
+  let wasOpen = app.drawerOpen
+  app.drawerOpen = true
+  app.activeTab = tab
+  if tab == dtSettings:
+    app.initDraftFromConfig()
+    if not app.settingsLoaded and not app.settingsBusy.load():
+      app.startSettingsWorker(0)
+  if not wasOpen:
+    var rc: RECT
+    discard GetWindowRect(app.hwnd, addr rc)
+    discard MoveWindow(app.hwnd, rc.left, rc.top, BarWidth, BarHeight + DrawerHeight, 1)
+  var cr: RECT
+  discard GetClientRect(app.hwnd, addr cr)
+  app.updateLayout(cr.width, cr.height)
   app.persistHudState()
   discard InvalidateRect(app.hwnd, nil, 0)
 
-# ---- Painting (Single-Bar Minimalist HUD) ----
+proc toggleDrawer*(app: AppUi) =
+  if app.drawerOpen:
+    app.drawerOpen = false
+    var rc: RECT
+    discard GetWindowRect(app.hwnd, addr rc)
+    discard MoveWindow(app.hwnd, rc.left, rc.top, BarWidth, BarHeight, 1)
+    var cr: RECT
+    discard GetClientRect(app.hwnd, addr cr)
+    app.updateLayout(cr.width, cr.height)
+    app.persistHudState()
+    discard InvalidateRect(app.hwnd, nil, 0)
+  else:
+    app.openDrawerToTab(dtActivity)
+
+proc openAccountSettings*(app: AppUi) =
+  app.openDrawerToTab(dtSettings)
+
+# ---- Painting (Minimal Bar + Custom GDI+ Rounded Tabbed Drawer) ----
+
+proc findElemRect(app: AppUi, id: UiElemId): RECT =
+  for e in app.hitElems:
+    if e.id == id: return e.rect
+  return RECT()
 
 proc paintWindow*(app: AppUi, hdc: HDC, w, h: int32) =
   let memDC = CreateCompatibleDC(hdc)
@@ -815,7 +1090,7 @@ proc paintWindow*(app: AppUi, hdc: HDC, w, h: int32) =
   discard GdipSetSmoothingMode(g, SmoothingModeAntiAlias)
   discard GdipSetTextRenderingHint(g, TextRenderingHintClearTypeGridFit)
 
-  # Sleek deep obsidian glass background
+  # Deep obsidian glass surface
   discard GdipGraphicsClear(g, ARGB(255, 14, 18, 28))
 
   let st = if app.client != nil: app.client.getState() else: lsDisconnected
@@ -833,20 +1108,16 @@ proc paintWindow*(app: AppUi, hdc: HDC, w, h: int32) =
     elif st == lsError: ARGB(255, 244, 63, 94)
     else: ARGB(255, 99, 102, 241)
 
-  # Subtle illuminated rim around the single bar
+  # Full rounded outer rim
   let rimColor = if isLive: (accent and 0x00FFFFFF'u32) or 0x88000000'u32 else: ARGB(150, 48, 58, 84)
   strokeRoundRect(g, 0.5, 0.5, cfloat(w) - 1.0, cfloat(h) - 1.0, 12.0, rimColor, 1.0)
 
-  # 1. Left: Spacefall Titlebar Icon
+  # 1. Top Single Bar: Spacefall Icon + Textbox + Optional Stacked Usage + Mic Circle
   let pulse =
     if isLive or app.connecting.load(): max(max(micLvl, outLvl), (sin(app.animPhase) + 1.0'f32) * 0.25'f32)
     else: (sin(app.animPhase * 0.5'f32) + 1.0'f32) * 0.12'f32
-  drawSpacefallIcon(g, 27.0, 27.0, 14.0, accent, pulse, app.hovered == hzIcon)
+  drawSpacefallIcon(g, 27.0, 27.0, 14.0, accent, pulse, app.hovered == elIcon)
 
-  # 2. Middle: Textbox sits seamlessly at x=56..w-56 (narrowed cleanly when usage badge is enabled)
-
-  # Optional stacked condensed usage block beside the Mic icon (0px vertical padding, 1px horizontal padding)
-  # Currencies sit on top of tokens; supports 0, 1, or 2 currencies max.
   if app.showUsageBadge:
     let tokTxt = formatCompactTokens(app.billingSnapshot.totalTokens) & "t"
     let nCur = min(2, app.cfg.activeCurrencies.len)
@@ -854,77 +1125,179 @@ proc paintWindow*(app: AppUi, hdc: HDC, w, h: int32) =
     let badgeX = cfloat(w - 49) - badgeW
     let padX = 1.0'f32
     let innerW = max(10.0'f32, badgeW - padX * 2.0'f32)
-
-    # Full-height 0px vertical margin container with 1px horizontal padding
     fillRoundRect(g, badgeX, 0.0, badgeW, cfloat(BarHeight), 4.0, ARGB(210, 19, 24, 36))
     strokeRoundRect(g, badgeX, 0.5, badgeW, cfloat(BarHeight - 1), 4.0, ARGB(100, 52, 66, 98), 1.0)
-
     if nCur == 0:
-      # 0 currencies: tall condensed tokens filling full 54px height (0px vertical margin)
       drawTextTight(g, tokTxt, badgeX + padX, 0.0, innerW, cfloat(BarHeight), 30.0,
-        ARGB(255, 205, 222, 248), hAlign = StringAlignmentCenter, vAlign = StringAlignmentCenter)
+        ARGB(255, 205, 222, 248))
     elif nCur == 1:
-      # 1 currency on top (27px) + tokens on bottom (27px), 0px vertical margin
       drawCurrencyTight(g, app.cfg, app.cfg.activeCurrencies[0], app.billingSnapshot.usd,
         badgeX + padX, 0.0, innerW, 27.0, 23.0, ARGB(255, 94, 234, 212))
-      drawTextTight(g, tokTxt, badgeX + padX, 27.0, innerW, 27.0, 22.0,
-        ARGB(255, 205, 220, 245), hAlign = StringAlignmentCenter, vAlign = StringAlignmentCenter)
+      drawTextTight(g, tokTxt, badgeX + padX, 27.0, innerW, 27.0, 22.0, ARGB(255, 205, 220, 245))
     else:
-      # 2 currencies stacked on top (18px each) + tokens on bottom (18px) = 54px, 0px vertical margin
       drawCurrencyTight(g, app.cfg, app.cfg.activeCurrencies[0], app.billingSnapshot.usd,
         badgeX + padX, 0.0, innerW, 18.0, 17.5, ARGB(255, 94, 234, 212))
       drawCurrencyTight(g, app.cfg, app.cfg.activeCurrencies[1], app.billingSnapshot.usd,
         badgeX + padX, 18.0, innerW, 18.0, 17.5, ARGB(255, 167, 139, 250))
-      drawTextTight(g, tokTxt, badgeX + padX, 36.0, innerW, 18.0, 17.0,
-        ARGB(255, 205, 220, 245), hAlign = StringAlignmentCenter, vAlign = StringAlignmentCenter)
+      drawTextTight(g, tokTxt, badgeX + padX, 36.0, innerW, 18.0, 17.0, ARGB(255, 205, 220, 245))
 
-  # 3. Right: Minimalist Mic Icon button
-  drawMicIcon(g, cfloat(w - 28), 27.0, isLive, micMuted, app.hovered == hzMic, micLvl)
+  drawMicIcon(g, cfloat(w - 28), 27.0, isLive, micMuted, app.hovered == elMic, micLvl)
 
-  # Optional hidden drawer (only visible if user double-clicks icon or enables via right-click menu)
-  if app.drawerOpen and h > BarHeight + 20:
+  # 2. Expanded Custom GDI+ Tabbed Drawer: ( Activity )  ( Settings )
+  if app.drawerOpen and h > BarHeight + 30:
     var divPen: GpPen = nil
     if GdipCreatePen1(ARGB(90, 56, 70, 100), 1.0, UnitPixel, addr divPen) == 0:
       discard GdipDrawLine(g, divPen, 16.0, cfloat(BarHeight), cfloat(w - 16), cfloat(BarHeight))
       discard GdipDeletePen(divPen)
 
-    var items: seq[LogEntry]
-    withLock(app.logLock):
-      items = app.logs
+    # Outer pill track around ( Activity ) ( Settings )
+    fillRoundRect(g, 16.0, 62.0, 208.0, 32.0, 16.0, ARGB(255, 11, 15, 24))
+    strokeRoundRect(g, 16.0, 62.0, 208.0, 32.0, 16.0, ARGB(130, 44, 56, 84), 1.0)
 
-    let maxRows = 5
-    let startIdx = max(0, items.len - maxRows)
-    var y = cfloat(BarHeight + 10)
-    for i in startIdx ..< items.len:
-      let e = items[i]
-      let (tag, col) = case e.kind
-        of lkUser: ("YOU", ARGB(255, 56, 189, 248))
-        of lkGemini: ("AI", ARGB(255, 167, 139, 250))
-        of lkTool: ("ACT", ARGB(255, 251, 146, 60))
-        of lkError: ("ERR", ARGB(255, 244, 63, 94))
-        of lkSystem: ("SYS", ARGB(255, 148, 163, 184))
-      drawTextGdip(g, tag, 18.0, y, 36.0, 26.0, 10.0, col, bold = true)
-      drawTextGdip(g, e.text, 56.0, y, cfloat(w - 72), 26.0, 11.5, ARGB(255, 224, 232, 246))
-      y += 30.0
+    drawPillBtn(g, app.findElemRect(elTabActivity), "Activity",
+      active = (app.activeTab == dtActivity), hovered = (app.hovered == elTabActivity))
+    drawPillBtn(g, app.findElemRect(elTabSettings), "Settings",
+      active = (app.activeTab == dtSettings), hovered = (app.hovered == elTabSettings),
+      accentColor = ARGB(255, 167, 139, 250))
+
+    # Top-right circle buttons: Connect, Pin, Collapse
+    drawCircleBtn(g, app.findElemRect(elCircleConnect), active = isLive, danger = false,
+      hovered = (app.hovered == elCircleConnect), glyph = if isLive: "●" else: "▶")
+    drawCircleBtn(g, app.findElemRect(elCirclePin), active = app.alwaysOnTop, danger = false,
+      hovered = (app.hovered == elCirclePin), glyph = "P")
+    drawCircleBtn(g, app.findElemRect(elCircleCollapse), active = false, danger = false,
+      hovered = (app.hovered == elCircleCollapse), glyph = "^")
+
+    if app.activeTab == dtActivity:
+      # Custom rounded quick-control pills
+      let visOn = app.client != nil and app.client.visionOn.load()
+      let ctrlOn = app.client != nil and app.client.autoState.enabled.load() and not app.client.autoState.emergencyStopped.load()
+      let earlyOn = app.client != nil and app.client.earlyActionOn.load()
+
+      drawPillBtn(g, app.findElemRect(elActVision), if visOn: "Vision ON" else: "Vision OFF",
+        active = visOn, hovered = (app.hovered == elActVision))
+      drawPillBtn(g, app.findElemRect(elActControl), if ctrlOn: "Control ON" else: "View Only",
+        active = ctrlOn, hovered = (app.hovered == elActControl), accentColor = ARGB(255, 251, 146, 60))
+      drawPillBtn(g, app.findElemRect(elActEarly), if earlyOn: "Early 2-3w" else: "Early OFF",
+        active = earlyOn, hovered = (app.hovered == elActEarly), accentColor = ARGB(255, 167, 139, 250))
+      drawPillBtn(g, app.findElemRect(elActFps), formatFps(app.cfg.fps) & " fps",
+        active = true, hovered = (app.hovered == elActFps), accentColor = ARGB(255, 56, 189, 248))
+      let monShort = if app.watchMonitor.hardwareId.len > 0: app.watchMonitor.hardwareId else: app.watchMonitor.name
+      drawPillBtn(g, app.findElemRect(elActMonitor), monShort,
+        active = true, hovered = (app.hovered == elActMonitor), accentColor = ARGB(255, 45, 212, 191))
+      drawCircleBtn(g, app.findElemRect(elActStop), active = false, danger = true,
+        hovered = (app.hovered == elActStop), glyph = "■")
+
+      # Rounded dark glass Activity feed card
+      let feedTop = 142.0'f32
+      let feedH = cfloat(h - 158)
+      fillRoundRect(g, 18.0, feedTop, cfloat(w - 36), feedH, 14.0, ARGB(255, 10, 14, 23))
+      strokeRoundRect(g, 18.0, feedTop, cfloat(w - 36), feedH, 14.0, ARGB(130, 40, 52, 78), 1.0)
+
+      var items: seq[LogEntry]
+      withLock(app.logLock):
+        items = app.logs
+
+      let rowH = 38.0'f32
+      let maxVis = max(1, int((feedH - 16.0) / rowH))
+      let endIdx = max(0, items.len - app.scrollOffset)
+      let startIdx = max(0, endIdx - maxVis)
+
+      if items.len == 0:
+        drawTextGdip(g, "No activity yet — click the orb or mic to go live.\nEarly action listens on your first 2-3 words and updates every 1s.",
+          32.0, feedTop + 20.0, cfloat(w - 64), feedH - 40.0, 12.0, ARGB(255, 104, 120, 148),
+          hAlign = StringAlignmentCenter, vAlign = StringAlignmentCenter)
+      else:
+        var y = feedTop + 10.0'f32
+        for i in startIdx ..< endIdx:
+          let e = items[i]
+          let (tag, bgTag, fgTag, txtCol) = case e.kind
+            of lkUser: ("YOU", ARGB(255, 18, 46, 68), ARGB(255, 56, 189, 248), ARGB(255, 228, 236, 248))
+            of lkGemini: ("AI", ARGB(255, 38, 28, 68), ARGB(255, 167, 139, 250), ARGB(255, 242, 246, 255))
+            of lkTool: ("ACT", ARGB(255, 62, 34, 18), ARGB(255, 251, 146, 60), ARGB(255, 254, 215, 170))
+            of lkError: ("ERR", ARGB(255, 68, 18, 34), ARGB(255, 251, 113, 133), ARGB(255, 254, 205, 211))
+            of lkSystem: ("SYS", ARGB(255, 24, 32, 48), ARGB(255, 148, 163, 184), ARGB(255, 166, 180, 204))
+          fillRoundRect(g, 28.0, y + 3.0, 42.0, 18.0, 9.0, bgTag)
+          drawTextGdip(g, tag, 28.0, y + 3.0, 42.0, 18.0, 9.5, fgTag, bold = true, hAlign = StringAlignmentCenter)
+          drawTextGdip(g, e.ts, 76.0, y + 3.0, 56.0, 18.0, 9.5, ARGB(255, 96, 112, 140))
+          drawTextGdip(g, e.text, 28.0, y + 20.0, cfloat(w - 56), 18.0, 11.5, txtCol)
+          y += rowH
+
+    else:
+      # ---- Custom GDI+ Settings Tab (Full Rounded Rectangles, Pill & Circle Buttons) ----
+      var stLine, cmdOut: string
+      withLock(app.settingsLock):
+        stLine = app.settingsStatus
+        cmdOut = app.settingsCmdOut
+      if stLine.len == 0:
+        withLock(app.authLock):
+          stLine = if app.auth.account.len > 0: "Google: " & app.auth.account else: "Sign in with Google or paste an API key"
+
+      drawTextGdip(g, stLine, 20.0, 102.0, cfloat(w - 214), 28.0, 11.5, ARGB(255, 180, 198, 226))
+      drawPillBtn(g, app.findElemRect(elSetSignIn),
+        if app.settingsBusy.load(): "Working..." else: "Sign in Google",
+        primary = true, hovered = (app.hovered == elSetSignIn))
+      drawCircleBtn(g, app.findElemRect(elSetRefresh), active = false, danger = false,
+        hovered = (app.hovered == elSetRefresh), glyph = "↻")
+
+      # Auth Mode Segmented Pills
+      drawPillBtn(g, app.findElemRect(elSetModeVertex), "Google Cloud / Vertex AI",
+        active = (app.draftBackend != "apikey"), hovered = (app.hovered == elSetModeVertex))
+      drawPillBtn(g, app.findElemRect(elSetModeApiKey), "Gemini API Key (Direct)",
+        active = (app.draftBackend == "apikey"), hovered = (app.hovered == elSetModeApiKey),
+        accentColor = ARGB(255, 167, 139, 250))
+
+      # Rounded Selector Rows
+      drawSelectorRow(g, app.findElemRect(elSetOrg), "Organization", app.draftOrgLabel, app.hovered == elSetOrg)
+      let billVal =
+        if app.draftBillName.len > 0: app.draftBillName & " (" & app.draftBillId & ")"
+        elif app.draftBillId.len > 0: app.draftBillId
+        else: "(Select Billing Account)"
+      drawSelectorRow(g, app.findElemRect(elSetBilling), "Billing Acct", billVal, app.hovered == elSetBilling)
+      let projVal = if app.draftProject.len > 0: app.draftProject else: "(Select GCP Project)"
+      drawSelectorRow(g, app.findElemRect(elSetProject), "Project ID", projVal, app.hovered == elSetProject)
+      drawSelectorRow(g, app.findElemRect(elSetRegion), "Region", app.draftLocation, app.hovered == elSetRegion, labelW = 50.0)
+      let micLabel = app.client.audioIn.getCurrentMicName(app.mics)
+      drawSelectorRow(g, app.findElemRect(elSetMic), "Microphone", micLabel, app.hovered == elSetMic)
+
+      # Inline rounded container for Setup Command or API Key Edit box
+      let inputRight = if app.draftBackend == "apikey": cfloat(w - 18) else: cfloat(w - 96)
+      fillRoundRect(g, 18.0, 320.0, inputRight - 18.0, 28.0, 12.0, ARGB(255, 19, 25, 40))
+      strokeRoundRect(g, 18.0, 320.0, inputRight - 18.0, 28.0, 12.0, ARGB(255, 52, 66, 98), 1.0)
+      if app.draftBackend != "apikey":
+        drawPillBtn(g, app.findElemRect(elSetRunCmd), "Run", active = true,
+          hovered = (app.hovered == elSetRunCmd), accentColor = ARGB(255, 251, 146, 60))
+
+      # Compact rounded status/output card
+      fillRoundRect(g, 18.0, 356.0, cfloat(w - 36), 42.0, 11.0, ARGB(255, 10, 14, 23))
+      strokeRoundRect(g, 18.0, 356.0, cfloat(w - 36), 42.0, 11.0, ARGB(110, 40, 52, 78), 1.0)
+      let outShown =
+        if cmdOut.len > 0: cmdOut.replace("\r\n", " | ").replace("\n", " | ")
+        elif app.draftBackend == "apikey": "Paste your Gemini API key above, then click Save & Apply."
+        else: "Click any rounded card to choose Billing/Project/Mic, Run command, then Save."
+      drawTextGdip(g, outShown, 28.0, 358.0, cfloat(w - 56), 38.0, 10.5, ARGB(255, 152, 170, 200))
+
+      # Footer: INI path caption + rounded Save & Apply pill
+      drawTextGdip(g, "Per-user INI: %APPDATA%\\Spacefall\\spacefall.ini  •  v" & AppVersion,
+        20.0, cfloat(h - 40), cfloat(w - 166), 26.0, 10.0, ARGB(255, 106, 122, 152))
+      drawPillBtn(g, app.findElemRect(elSetSave), "Save & Apply", primary = true,
+        hovered = (app.hovered == elSetSave))
 
   discard BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY)
 
-# ---- Subclassed Borderless Edit Control (Placeholder + Enter + Esc) ----
+# ---- Subclassed Borderless Edit Control ----
 
 proc editSubclassProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM): LRESULT {.stdcall.} =
   if msg == WM_KEYDOWN:
     if wParam == uint64(VK_RETURN):
-      if gApp != nil:
-        gApp.submitInputText()
+      if gApp != nil: gApp.submitInputText()
       return 0
     elif wParam == uint64(VK_ESCAPE):
-      if gApp != nil and gApp.client != nil:
-        gApp.client.emergencyStop()
+      if gApp != nil and gApp.client != nil: gApp.client.emergencyStop()
       return 0
   elif msg == WM_CHAR and wParam == uint64(VK_RETURN):
     return 0
   elif msg == WM_RBUTTONUP:
-    # Forward right-click to main window so right-click menu works anywhere on the bar
     if gApp != nil and gApp.hwnd != nil:
       discard PostMessageW(gApp.hwnd, WM_RBUTTONUP, wParam, lParam)
     return 0
@@ -936,7 +1309,6 @@ proc editSubclassProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM): LR
       DefWindowProcW(hwnd, msg, wParam, lParam)
 
   if msg == WM_PAINT and gApp != nil and GetWindowTextLengthW(hwnd) == 0:
-    # Draw crisp subtle placeholder text when textbox is empty
     let hdc = GetDC(hwnd)
     if hdc != nil:
       var rc: RECT
@@ -948,60 +1320,106 @@ proc editSubclassProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM): LR
       discard DrawTextW(hdc, addr cueW[0], INT(cueW.len - 1), addr rc, DT_LEFT or DT_VCENTER or DT_SINGLELINE)
       discard SelectObject(hdc, oldFont)
       discard ReleaseDC(hwnd, hdc)
-
   return res
 
-# ---- Context Menu (Right-Click Anywhere on the Bar) ----
+# ---- Settings Inline Popup Pickers (Triggered by Clicking Rounded Selector Cards) ----
 
-proc applyNewSettings(app: AppUi, newCfg: SpacefallConfig, newAuth: GCloudAuth) =
-  app.cfg = newCfg
-  app.showUsageBadge = newCfg.showUsageBesideMic
-  withLock(app.authLock):
-    app.auth = newAuth
-  if app.client != nil:
-    let wasLive = app.client.running.load()
-    if wasLive:
-      app.client.disconnect()
-    app.client.cfg = newCfg
-    app.client.auth = newAuth
-    app.client.setFps(newCfg.fps)
-    app.client.visionOn.store(newCfg.visionEnabled)
-    app.client.idleNarrationOn.store(newCfg.idleCommentarySec > 0)
-    app.client.autoState.enabled.store(newCfg.controlEnabled)
-  app.appendLog(lkSystem, "Settings saved (" &
-    (if newCfg.backend == "apikey": "API Key" else: "Project: " & newCfg.project & ", Billing: " & newCfg.billingAccountId) & ")")
-  var rc: RECT
-  discard GetClientRect(app.hwnd, addr rc)
-  app.updateLayout(rc.width, rc.height)
+proc showSettingsPicker(app: AppUi, which: UiElemId) =
+  let hMenu = CreatePopupMenu()
+  if hMenu == nil: return
+  defer: discard DestroyMenu(hMenu)
+
+  proc addOpt(id: uint64, label: string, checked = false) =
+    let w = toWide(label)
+    discard AppendMenuW(hMenu, MF_STRING or (if checked: MF_CHECKED else: 0'u32), id, addr w[0])
+
+  case which
+  of elSetOrg:
+    addOpt(PickOrgBase, "(Personal / No Organization)", app.draftOrgId.len == 0)
+    withLock(app.settingsLock):
+      for i, o in app.orgs:
+        addOpt(PickOrgBase + uint64(i + 1), o.name & " (" & o.id & ")", o.id == app.draftOrgId)
+  of elSetBilling:
+    var count = 0
+    withLock(app.settingsLock):
+      count = app.billings.len
+      for i, b in app.billings:
+        let tag = if b.open: " [OPEN]" else: " [CLOSED]"
+        addOpt(PickBillBase + uint64(i), b.name & " (" & b.id & ")" & tag, b.id == app.draftBillId)
+    if count == 0:
+      addOpt(0, "(No billing accounts found — click Sign in Google or Refresh)")
+  of elSetProject:
+    var count = 0
+    withLock(app.settingsLock):
+      count = app.projects.len
+      for i, p in app.projects:
+        addOpt(PickProjBase + uint64(i), p.id & " — " & p.name, p.id == app.draftProject)
+    if count == 0:
+      addOpt(0, "(No projects loaded — click Refresh)")
+  of elSetRegion:
+    for i, r in RegionPresets:
+      addOpt(PickRegionBase + uint64(i), r, r == app.draftLocation)
+  of elSetMic:
+    app.mics = enumerateMicrophones()
+    let curId = app.client.audioIn.getDeviceId()
+    let defLbl = if app.mics.len > 0: "System Default (" & app.mics[0].name & ")" else: "System Default"
+    addOpt(MenuMicDefault, defLbl, curId == WAVE_MAPPER)
+    for i, m in app.mics:
+      addOpt(MenuMicBase + uint64(i), m.name, curId == m.id)
+  else:
+    return
+
+  var pt: POINT
+  discard GetCursorPos(addr pt)
+  discard SetForegroundWindow(app.hwnd)
+  let cmd = uint64(TrackPopupMenu(hMenu, TPM_RIGHTBUTTON or TPM_RETURNCMD or TPM_NONOTIFY, pt.x, pt.y, 0, app.hwnd, nil))
+  if cmd == 0: return
+
+  if cmd == PickOrgBase:
+    app.draftOrgId = ""
+    app.draftOrgLabel = "(Personal / No Organization)"
+  elif cmd > PickOrgBase and cmd < PickBillBase:
+    let idx = int(cmd - PickOrgBase - 1)
+    withLock(app.settingsLock):
+      if idx >= 0 and idx < app.orgs.len:
+        app.draftOrgId = app.orgs[idx].id
+        app.draftOrgLabel = app.orgs[idx].name & " (" & app.orgs[idx].id & ")"
+  elif cmd >= PickBillBase and cmd < PickProjBase:
+    let idx = int(cmd - PickBillBase)
+    withLock(app.settingsLock):
+      if idx >= 0 and idx < app.billings.len:
+        app.draftBillId = app.billings[idx].id
+        app.draftBillName = app.billings[idx].name
+    app.draftCmd = app.buildDraftCommand()
+    app.syncSettingsEditBox()
+  elif cmd >= PickProjBase and cmd < PickRegionBase:
+    let idx = int(cmd - PickProjBase)
+    withLock(app.settingsLock):
+      if idx >= 0 and idx < app.projects.len:
+        app.draftProject = app.projects[idx].id
+    app.draftCmd = app.buildDraftCommand()
+    app.syncSettingsEditBox()
+  elif cmd >= PickRegionBase and cmd < PickRegionBase + uint64(RegionPresets.len):
+    app.draftLocation = RegionPresets[int(cmd - PickRegionBase)]
+  elif cmd == MenuMicDefault:
+    app.client.audioIn.selectDevice(WAVE_MAPPER)
+    app.cfg.micName = ""
+    app.persistHudState()
+  elif cmd >= MenuMicBase and cmd < MenuMicBase + uint64(app.mics.len):
+    let chosen = app.mics[int(cmd - MenuMicBase)]
+    app.client.audioIn.selectDevice(chosen.id)
+    app.cfg.micName = chosen.name
+    app.persistHudState()
+
   discard InvalidateRect(app.hwnd, nil, 0)
-  if app.hEdit != nil:
-    discard InvalidateRect(app.hEdit, nil, 1)
 
-proc openAccountSettings*(app: AppUi) =
-  var curAuth: GCloudAuth
-  withLock(app.authLock):
-    curAuth = app.auth
-  # Snapshot latest HUD position into cfg before opening settings
-  if app.hwnd != nil:
-    var rc: RECT
-    if GetWindowRect(app.hwnd, addr rc) != 0:
-      app.cfg.hudX = rc.left
-      app.cfg.hudY = rc.top
-  let cb: SettingsSavedCallback = proc(newCfg: SpacefallConfig, newAuth: GCloudAuth) {.gcsafe.} =
-    app.applyNewSettings(newCfg, newAuth)
-  let movedCb: SettingsMovedCallback = proc(sx, sy: int32) {.gcsafe.} =
-    app.cfg.settingsX = sx
-    app.cfg.settingsY = sy
-    saveConfig(app.cfg)
-  openSettingsDialog(app.hwnd, app.hudMonitor, app.cfg, curAuth, app.hAppIcon, cb, movedCb)
+# ---- Right-Click Context Menu ----
 
 proc showContextMenu(app: AppUi) =
   let hMenu = CreatePopupMenu()
-  if hMenu == nil:
-    return
+  if hMenu == nil: return
   defer: discard DestroyMenu(hMenu)
 
-  # Refresh microphones and billing snapshot only when the right-click menu opens
   app.mics = enumerateMicrophones()
   app.refreshBillingSnapshot()
   if app.showUsageBadge:
@@ -1026,7 +1444,6 @@ proc showContextMenu(app: AppUi) =
   discard AppendMenuW(hMenu, MF_SEPARATOR, 0, nil)
   addItem(hMenu, MenuVision, "Screen Vision", visOn)
 
-  # Broadcast FPS submenu (0.2, 1, 4, 30, 60 fps)
   let hFpsSub = CreatePopupMenu()
   if hFpsSub != nil:
     for i, f in FpsPresets:
@@ -1034,17 +1451,15 @@ proc showContextMenu(app: AppUi) =
         if f < 0.99: formatFps(f) & " fps (1 frame / 5s)"
         elif abs(f - 1.0) < 0.01: "1 fps (Default)"
         else: formatFps(f) & " fps"
-      let isCur = abs(app.cfg.fps - f) < 0.05
-      addItem(hFpsSub, MenuFpsBase + uint64(i), lbl, isCur)
-    let fpsTitle = "Broadcast FPS: " & formatFps(app.cfg.fps) & " fps"
-    let fpsW = toWide(fpsTitle)
+      addItem(hFpsSub, MenuFpsBase + uint64(i), lbl, abs(app.cfg.fps - f) < 0.05)
+    let fpsW = toWide("Broadcast FPS: " & formatFps(app.cfg.fps) & " fps")
     discard AppendMenuW(hMenu, MF_POPUP or MF_STRING, cast[uint64](hFpsSub), addr fpsW[0])
 
   addItem(hMenu, MenuControl, "Desktop Control (Click / Type)", ctrlOn)
   addItem(hMenu, MenuIdleSpeak, "Idle Screen Commentary", idleOn)
   addItem(hMenu, MenuEarlyAction, "Early Action (2-3 Words / 1s)", earlyOn)
 
-  # Microphone submenu directly above the Watch monitor separator & list
+  # Microphone submenu directly above Watch monitor list
   let hMicSub = CreatePopupMenu()
   if hMicSub != nil:
     let curDevId = app.client.audioIn.getDeviceId()
@@ -1054,8 +1469,7 @@ proc showContextMenu(app: AppUi) =
       discard AppendMenuW(hMicSub, MF_SEPARATOR, 0, nil)
       for i, m in app.mics:
         addItem(hMicSub, MenuMicBase + uint64(i), m.name, curDevId == m.id)
-    let curMicLabel = "Microphone: " & app.client.audioIn.getCurrentMicName(app.mics)
-    let curMicW = toWide(curMicLabel)
+    let curMicW = toWide("Microphone: " & app.client.audioIn.getCurrentMicName(app.mics))
     discard AppendMenuW(hMenu, MF_POPUP or MF_STRING, cast[uint64](hMicSub), addr curMicW[0])
 
   discard AppendMenuW(hMenu, MF_SEPARATOR, 0, nil)
@@ -1064,7 +1478,7 @@ proc showContextMenu(app: AppUi) =
     let label = "Watch: " & m.displayName & " (" & $m.bounds.width & "x" & $m.bounds.height & ")" & primaryTag
     addItem(hMenu, MenuWatchMonBase + uint64(i), label, m.name == app.watchMonitor.name)
 
-  # Billing submenu (tokens, USD, INR — refreshed when right-click opens)
+  # Billing submenu with Currencies -> Recent + Other currencies
   discard AppendMenuW(hMenu, MF_SEPARATOR, 0, nil)
   let hBillSub = CreatePopupMenu()
   if hBillSub != nil:
@@ -1087,35 +1501,21 @@ proc showContextMenu(app: AppUi) =
       formatFloat(app.cfg.outputUsdPer1M, ffDecimal, 2) & "/1M out", disabled = true)
     discard AppendMenuW(hBillSub, MF_SEPARATOR, 0, nil)
 
-    # Currencies submenu (0, 1, or 2 currencies max: recent currencies above "Other currencies")
     let hCurrSub = CreatePopupMenu()
     if hCurrSub != nil:
-      # Recent currencies right at the top
       for rCode in app.cfg.recentCurrencies:
-        var ci = -1
         for idx, cd in AllCurrencies:
           if cd.code == rCode:
-            ci = idx
+            addItem(hCurrSub, MenuCurrBase + uint64(idx), cd.code & " (" & cd.symbol.strip() & ") — " & cd.name, cd.code in app.cfg.activeCurrencies)
             break
-        if ci >= 0:
-          let cd = AllCurrencies[ci]
-          let isAct = cd.code in app.cfg.activeCurrencies
-          let lbl = cd.code & " (" & cd.symbol.strip() & ") — " & cd.name
-          addItem(hCurrSub, MenuCurrBase + uint64(ci), lbl, isAct)
-
       discard AppendMenuW(hCurrSub, MF_SEPARATOR, 0, nil)
-
-      # Second nested submenu: "Other currencies" containing all remaining currencies
       let hOtherCurr = CreatePopupMenu()
       if hOtherCurr != nil:
         for idx, cd in AllCurrencies:
           if cd.code notin app.cfg.recentCurrencies:
-            let isAct = cd.code in app.cfg.activeCurrencies
-            let lbl = cd.code & " (" & cd.symbol.strip() & ") — " & cd.name
-            addItem(hOtherCurr, MenuCurrBase + uint64(idx), lbl, isAct)
+            addItem(hOtherCurr, MenuCurrBase + uint64(idx), cd.code & " (" & cd.symbol.strip() & ") — " & cd.name, cd.code in app.cfg.activeCurrencies)
         let otherW = toWide("Other currencies")
         discard AppendMenuW(hCurrSub, MF_POPUP or MF_STRING, cast[uint64](hOtherCurr), addr otherW[0])
-
       let currLabel = "Currencies (" & $app.cfg.activeCurrencies.len & "/2): " &
                       (if app.cfg.activeCurrencies.len > 0: app.cfg.activeCurrencies.join(", ") else: "None")
       let currW = toWide(currLabel)
@@ -1132,7 +1532,7 @@ proc showContextMenu(app: AppUi) =
     discard AppendMenuW(hMenu, MF_POPUP or MF_STRING, cast[uint64](hBillSub), addr billW[0])
 
   discard AppendMenuW(hMenu, MF_SEPARATOR, 0, nil)
-  addItem(hMenu, MenuDrawer, "Show Activity Drawer", app.drawerOpen)
+  addItem(hMenu, MenuDrawer, "Show Activity / Settings Drawer", app.drawerOpen)
   addItem(hMenu, MenuPin, "Always on Top", app.alwaysOnTop)
   addItem(hMenu, MenuStop, "Emergency Stop (Ctrl+Shift+X)")
   discard AppendMenuW(hMenu, MF_SEPARATOR, 0, nil)
@@ -1144,8 +1544,7 @@ proc showContextMenu(app: AppUi) =
   let cmd = uint64(TrackPopupMenu(hMenu, TPM_RIGHTBUTTON or TPM_RETURNCMD or TPM_NONOTIFY, pt.x, pt.y, 0, app.hwnd, nil))
 
   case cmd
-  of MenuConnect:
-    app.toggleConnect()
+  of MenuConnect: app.toggleConnect()
   of MenuMic:
     let nextMuted = not app.client.audioIn.isMuted()
     app.client.audioIn.setMuted(nextMuted)
@@ -1180,7 +1579,7 @@ proc showContextMenu(app: AppUi) =
     app.persistHudState()
     app.appendLog(lkSystem, "Mic switched to " & app.client.audioIn.getCurrentMicName(app.mics))
   of MenuChangeBilling:
-    app.openAccountSettings()
+    app.openDrawerToTab(dtSettings)
   of MenuToggleUsageBadge:
     app.showUsageBadge = not app.showUsageBadge
     app.persistHudState()
@@ -1224,14 +1623,102 @@ proc showContextMenu(app: AppUi) =
       var rc: RECT
       discard GetClientRect(app.hwnd, addr rc)
       app.updateLayout(rc.width, rc.height)
-      app.appendLog(lkSystem, "Currencies (" & $app.cfg.activeCurrencies.len & "/2): " &
-        (if app.cfg.activeCurrencies.len > 0: app.cfg.activeCurrencies.join(", ") else: "None"))
 
   discard InvalidateRect(app.hwnd, nil, 0)
   if app.hEdit != nil:
     discard InvalidateRect(app.hEdit, nil, 1)
 
+# ---- Click Dispatch for Custom GDI+ Drawer Controls ----
+
+proc handleElemClick(app: AppUi, id: UiElemId) =
+  case id
+  of elTabActivity:
+    app.openDrawerToTab(dtActivity)
+  of elTabSettings:
+    app.openDrawerToTab(dtSettings)
+  of elCircleConnect:
+    app.toggleConnect()
+  of elCirclePin:
+    app.alwaysOnTop = not app.alwaysOnTop
+    let insertAfter = if app.alwaysOnTop: HWND_TOPMOST else: HWND_NOTOPMOST
+    discard SetWindowPos(app.hwnd, insertAfter, 0, 0, 0, 0, SWP_NOMOVE or SWP_NOSIZE or SWP_NOACTIVATE)
+    app.persistHudState()
+  of elCircleCollapse:
+    app.toggleDrawer()
+  of elActVision:
+    let nextVis = not app.client.visionOn.load()
+    app.client.visionOn.store(nextVis)
+    app.persistHudState()
+    app.appendLog(lkSystem, if nextVis: "Screen vision ON" else: "Screen vision OFF")
+  of elActControl:
+    let onNow = app.client.autoState.enabled.load() and not app.client.autoState.emergencyStopped.load()
+    if onNow:
+      app.client.autoState.enabled.store(false)
+      app.appendLog(lkSystem, "Desktop control paused (View-Only)")
+    else:
+      app.client.resumeControl()
+    app.persistHudState()
+  of elActEarly:
+    let nextEarly = not app.client.earlyActionOn.load()
+    app.client.earlyActionOn.store(nextEarly)
+    app.persistHudState()
+    app.appendLog(lkSystem, if nextEarly: "Early incremental action ON (2-3 words / 1s)" else: "Early incremental action OFF")
+  of elActFps:
+    var idx = 1
+    for i, f in FpsPresets:
+      if abs(app.cfg.fps - f) < 0.05:
+        idx = (i + 1) mod FpsPresets.len
+        break
+    let nextFps = FpsPresets[idx]
+    app.cfg.fps = nextFps
+    app.client.setFps(nextFps)
+    saveConfig(app.cfg)
+    app.appendLog(lkSystem, "Broadcast FPS set to " & formatFps(nextFps) & " fps")
+  of elActMonitor:
+    app.switchWatchMonitor()
+  of elActStop:
+    app.client.emergencyStop()
+  of elSetSignIn:
+    app.startSettingsWorker(1)
+  of elSetRefresh:
+    app.startSettingsWorker(0)
+  of elSetModeVertex:
+    if app.draftBackend != "vertex":
+      app.draftApiKey = getEditText(app.hSettingsEdit)
+      app.draftBackend = "vertex"
+      app.syncSettingsEditBox()
+      var cr: RECT
+      discard GetClientRect(app.hwnd, addr cr)
+      app.updateLayout(cr.width, cr.height)
+  of elSetModeApiKey:
+    if app.draftBackend != "apikey":
+      app.draftCmd = getEditText(app.hSettingsEdit)
+      app.draftBackend = "apikey"
+      app.syncSettingsEditBox()
+      var cr: RECT
+      discard GetClientRect(app.hwnd, addr cr)
+      app.updateLayout(cr.width, cr.height)
+  of elSetOrg, elSetBilling, elSetProject, elSetRegion, elSetMic:
+    app.showSettingsPicker(id)
+  of elSetRunCmd:
+    let cmdStr = getEditText(app.hSettingsEdit)
+    app.draftCmd = cmdStr
+    withLock(app.settingsLock):
+      app.settingsPendingCmd = cmdStr
+    app.startSettingsWorker(2)
+  of elSetSave:
+    app.applyDraftSettings()
+  else:
+    discard
+  discard InvalidateRect(app.hwnd, nil, 0)
+
 # ---- Main Window Procedure ----
+
+proc hitTestElem(app: AppUi, x, y: int32): UiElemId =
+  for e in app.hitElems:
+    if ptInRect(e.rect, x, y):
+      return e.id
+  return elNone
 
 proc wndProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM): LRESULT {.stdcall.} =
   if gApp == nil:
@@ -1253,10 +1740,13 @@ proc wndProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM): LRESULT {.s
     let sy = int32(int16((lParam shr 16) and 0xFFFF))
     var pt = POINT(x: sx, y: sy)
     discard ScreenToClient(hwnd, addr pt)
-    if ptInRect(gApp.iconRect, pt.x, pt.y) or ptInRect(gApp.micRect, pt.x, pt.y):
+    if gApp.hitTestElem(pt.x, pt.y) != elNone:
       return HTCLIENT
-    # Outer padding & bar frame drag the chromeless window seamlessly
-    return HTCAPTION
+    if pt.y <= BarHeight:
+      return HTCAPTION
+    if gApp.drawerOpen and pt.y <= 98:
+      return HTCAPTION
+    return HTCLIENT
 
   of WM_MOUSEMOVE:
     let mx = int32(int16(lParam and 0xFFFF))
@@ -1266,24 +1756,22 @@ proc wndProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM): LRESULT {.s
         gApp.draggingIcon = false
         DragWindowMove(hwnd)
         return 0
-    let hit =
-      if ptInRect(gApp.iconRect, mx, my): hzIcon
-      elif ptInRect(gApp.micRect, mx, my): hzMic
-      else: hzNone
+    let hit = gApp.hitTestElem(mx, my)
     if hit != gApp.hovered:
       gApp.hovered = hit
       discard InvalidateRect(hwnd, nil, 0)
-    discard SetCursor(LoadCursorW(nil, if hit != hzNone: IDC_HAND else: IDC_ARROW))
+    discard SetCursor(LoadCursorW(nil, if hit != elNone: IDC_HAND else: IDC_ARROW))
     return 0
 
   of WM_LBUTTONDOWN:
     let mx = int32(int16(lParam and 0xFFFF))
     let my = int32(int16((lParam shr 16) and 0xFFFF))
-    if ptInRect(gApp.iconRect, mx, my):
+    let hit = gApp.hitTestElem(mx, my)
+    if hit == elIcon:
       gApp.draggingIcon = true
       gApp.dragStartPt = POINT(x: mx, y: my)
       return 0
-    elif ptInRect(gApp.micRect, mx, my):
+    elif hit == elMic:
       if gApp.client.running.load():
         let nextMuted = not gApp.client.audioIn.isMuted()
         gApp.client.audioIn.setMuted(nextMuted)
@@ -1296,6 +1784,9 @@ proc wndProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM): LRESULT {.s
       discard InvalidateRect(hwnd, nil, 0)
       if gApp.hEdit != nil:
         discard InvalidateRect(gApp.hEdit, nil, 1)
+      return 0
+    elif hit != elNone:
+      gApp.handleElemClick(hit)
       return 0
     return 0
 
@@ -1315,12 +1806,28 @@ proc wndProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM): LRESULT {.s
       return 0
     return 0
 
+  of WM_MOUSEWHEEL:
+    if gApp.drawerOpen and gApp.activeTab == dtActivity:
+      let delta = int16((wParam shr 16) and 0xFFFF)
+      withLock(gApp.logLock):
+        if delta > 0:
+          gApp.scrollOffset = min(max(0, gApp.logs.len - 1), gApp.scrollOffset + 2)
+        else:
+          gApp.scrollOffset = max(0, gApp.scrollOffset - 2)
+      discard InvalidateRect(hwnd, nil, 0)
+    return 0
+
   of WM_RBUTTONUP:
     gApp.showContextMenu()
     return 0
 
   of WM_CTLCOLOREDIT:
     let editDc = cast[HDC](wParam)
+    let ctrlHwnd = cast[HWND](lParam)
+    if ctrlHwnd == gApp.hSettingsEdit:
+      discard SetTextColor(editDc, RGB(230, 240, 255))
+      discard SetBkColor(editDc, RGB(19, 25, 40))
+      return cast[LRESULT](gApp.hSetEditBrush)
     discard SetTextColor(editDc, RGB(240, 245, 255))
     discard SetBkColor(editDc, RGB(14, 18, 28))
     return cast[LRESULT](gApp.hEditBrush)
@@ -1372,7 +1879,29 @@ proc wndProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM): LRESULT {.s
     return 0
 
   of WM_APP_ONBOARD:
-    gApp.openAccountSettings()
+    gApp.openDrawerToTab(dtSettings)
+    return 0
+
+  of WM_APP_SETTINGS_LOADED:
+    if wParam == 1'u64:
+      # Auto-populate first open billing account & active project if draft is empty
+      withLock(gApp.settingsLock):
+        if gApp.draftBillId.len == 0:
+          for b in gApp.billings:
+            if b.open:
+              gApp.draftBillId = b.id
+              gApp.draftBillName = b.name
+              break
+          if gApp.draftBillId.len == 0 and gApp.billings.len > 0:
+            gApp.draftBillId = gApp.billings[0].id
+            gApp.draftBillName = gApp.billings[0].name
+        if gApp.draftProject.len == 0 and gApp.auth.project.len > 0:
+          gApp.draftProject = gApp.auth.project
+        elif gApp.draftProject.len == 0 and gApp.projects.len > 0:
+          gApp.draftProject = gApp.projects[0].id
+      gApp.draftCmd = gApp.buildDraftCommand()
+      gApp.syncSettingsEditBox()
+    discard InvalidateRect(hwnd, nil, 0)
     return 0
 
   of WM_PAINT:
@@ -1407,6 +1936,9 @@ proc wndProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM): LRESULT {.s
     if gApp.authInitActive:
       joinThread(gApp.authInitThread)
       gApp.authInitActive = false
+    if gApp.settingsThreadActive:
+      joinThread(gApp.settingsThread)
+      gApp.settingsThreadActive = false
     discard DestroyWindow(hwnd)
     return 0
 
@@ -1426,9 +1958,11 @@ proc runSpacefallUi*() =
   gApp = app
   initLock(app.logLock)
   initLock(app.authLock)
+  initLock(app.settingsLock)
   app.connecting.store(false)
+  app.settingsBusy.store(false)
+  app.activeTab = dtActivity
 
-  # Start GDI+
   var gpIn = GdiplusStartupInput(GdiplusVersion: 1)
   discard GdiplusStartup(addr app.gpToken, addr gpIn, nil)
   defer:
@@ -1441,7 +1975,6 @@ proc runSpacefallUi*() =
   app.drawerOpen = app.cfg.drawerOpen
   app.showUsageBadge = app.cfg.showUsageBesideMic
 
-  # Discover monitors & restore last selected watch monitor (by saved hardware/GDI name, then primary/secondary)
   app.monitors = enumerateMonitors()
   app.hudMonitor = getSecondaryMonitor(app.monitors)
   var matchedMon = false
@@ -1453,16 +1986,12 @@ proc runSpacefallUi*() =
         matchedMon = true
         break
   if not matchedMon:
-    if app.cfg.watchMonitor == "secondary":
-      app.watchMonitor = getSecondaryMonitor(app.monitors)
-    else:
-      app.watchMonitor = getPrimaryMonitor(app.monitors)
+    app.watchMonitor = if app.cfg.watchMonitor == "secondary": getSecondaryMonitor(app.monitors) else: getPrimaryMonitor(app.monitors)
 
   let onLogCb: UiNotifyCallback = proc(kind: LogKind, msg: string) {.gcsafe.} =
     app.appendLog(kind, msg)
   app.client = newGeminiLiveClient(app.cfg, app.auth, app.watchMonitor.bounds, onLogCb)
 
-  # Restore last selected microphone & mute state
   app.mics = enumerateMicrophones()
   if app.cfg.micName.len > 0:
     for m in app.mics:
@@ -1470,11 +1999,10 @@ proc runSpacefallUi*() =
         app.client.audioIn.selectDevice(m.id)
         break
   app.client.audioIn.setMuted(app.cfg.micMuted)
+  app.initDraftFromConfig()
 
-  # Synthesize native Win32 Spacefall icon
   app.hAppIcon = createAppWindowIcon()
 
-  # Register chromeless Win32 window class
   let hInst = GetModuleHandleW(nil)
   let classW = toWide(WindowClassName)
   var wc: WNDCLASSEXW
@@ -1489,7 +2017,6 @@ proc runSpacefallUi*() =
   wc.lpszClassName = addr classW[0]
   discard RegisterClassExW(addr wc)
 
-  # Register click-through marching-ants monitor highlight overlay class
   let overlayClsW = toWide(OverlayClassName)
   var owc: WNDCLASSEXW
   zeroMem(addr owc, sizeof(owc))
@@ -1500,7 +2027,6 @@ proc runSpacefallUi*() =
   owc.lpszClassName = addr overlayClsW[0]
   discard RegisterClassExW(addr owc)
 
-  # Restore saved HUD position if visible on current virtual desktop; otherwise top-center of Monitor 2
   let work = app.hudMonitor.workArea
   let vx = GetSystemMetrics(SM_XVIRTUALSCREEN)
   let vy = GetSystemMetrics(SM_YVIRTUALSCREEN)
@@ -1519,21 +2045,17 @@ proc runSpacefallUi*() =
 
   let exStyle = WS_EX_APPWINDOW or WS_EX_LAYERED or (if app.alwaysOnTop: WS_EX_TOPMOST else: 0'u32)
   app.hwnd = CreateWindowExW(
-    exStyle,
-    addr classW[0],
-    addr titleW[0],
+    exStyle, addr classW[0], addr titleW[0],
     WS_POPUP or WS_CLIPCHILDREN or WS_VISIBLE,
     winX, winY, BarWidth, initH,
     nil, nil, hInst, nil
   )
-  if app.hwnd == nil:
-    return
+  if app.hwnd == nil: return
 
   if app.hAppIcon != nil:
     discard SendMessageW(app.hwnd, WM_SETICON, ICON_SMALL, cast[LPARAM](app.hAppIcon))
     discard SendMessageW(app.hwnd, WM_SETICON, ICON_BIG, cast[LPARAM](app.hAppIcon))
 
-  # Obsidian translucency + Win11 rounded pill corners + dark rim
   discard SetLayeredWindowAttributes(app.hwnd, 0, app.cfg.windowAlpha, LWA_ALPHA)
   var darkMode: BOOL = 1
   discard DwmSetWindowAttribute(app.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, addr darkMode, DWORD(sizeof(darkMode)))
@@ -1542,26 +2064,37 @@ proc runSpacefallUi*() =
   var borderCol: COLORREF = RGB(48, 60, 88)
   discard DwmSetWindowAttribute(app.hwnd, DWMWA_BORDER_COLOR, addr borderCol, DWORD(sizeof(borderCol)))
 
-  # Seamless borderless textbox in the middle of the single bar
   let editClassW = toWide("EDIT")
   let emptyW = toWide("")
+  let fontW = toWide("Segoe UI")
+  app.hEditFont = CreateFontW(-17, 0, 0, 0, FW_NORMAL, 0, 0, 0,
+    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, addr fontW[0])
+  app.hSmallEditFont = CreateFontW(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0,
+    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, addr fontW[0])
+  app.hEditBrush = CreateSolidBrush(RGB(14, 18, 28))
+  app.hSetEditBrush = CreateSolidBrush(RGB(19, 25, 40))
+
   app.hEdit = CreateWindowExW(
-    0,
-    addr editClassW[0],
-    addr emptyW[0],
+    0, addr editClassW[0], addr emptyW[0],
     WS_CHILD or WS_VISIBLE or WS_TABSTOP or ES_LEFT or ES_AUTOHSCROLL,
     56, 16, BarWidth - 112, 24,
     app.hwnd, cast[HMENU](EditInputId), hInst, nil
   )
-  let fontW = toWide("Segoe UI")
-  app.hEditFont = CreateFontW(-17, 0, 0, 0, FW_NORMAL, 0, 0, 0,
-    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, addr fontW[0])
-  app.hEditBrush = CreateSolidBrush(RGB(14, 18, 28))
   if app.hEdit != nil:
     discard SendMessageW(app.hEdit, WM_SETFONT, cast[WPARAM](app.hEditFont), 1)
     app.origEditProc = cast[WNDPROC](SetWindowLongPtrW(app.hEdit, GWLP_WNDPROC, cast[int64](editSubclassProc)))
 
-  # Global hotkeys: Ctrl+Shift+X = Stop, Ctrl+Alt+Space = Mic, Ctrl+Alt+M = Switch Monitor
+  # Seamless dark borderless Edit inside Settings tab rounded pill container (hidden unless Settings tab is open)
+  app.hSettingsEdit = CreateWindowExW(
+    0, addr editClassW[0], addr emptyW[0],
+    WS_CHILD or WS_TABSTOP or ES_LEFT or ES_AUTOHSCROLL,
+    28, 325, BarWidth - 126, 20,
+    app.hwnd, cast[HMENU](EditSettingsId), hInst, nil
+  )
+  if app.hSettingsEdit != nil:
+    discard SendMessageW(app.hSettingsEdit, WM_SETFONT, cast[WPARAM](app.hSmallEditFont), 1)
+    app.syncSettingsEditBox()
+
   discard RegisterHotKey(app.hwnd, HotkeyStopId, MOD_CONTROL or MOD_SHIFT or MOD_NOREPEAT, uint32('X'))
   discard RegisterHotKey(app.hwnd, HotkeyMicId, MOD_CONTROL or MOD_ALT or MOD_NOREPEAT, uint32(VK_SPACE))
   discard RegisterHotKey(app.hwnd, HotkeyMonId, MOD_CONTROL or MOD_ALT or MOD_NOREPEAT, uint32('M'))
@@ -1573,12 +2106,11 @@ proc runSpacefallUi*() =
   discard ShowWindow(app.hwnd, SW_SHOW)
   discard UpdateWindow(app.hwnd)
   discard SetTimer(app.hwnd, TimerAnimId, 33, nil)
-  discard SetTimer(app.hwnd, TimerBillingId, 60000, nil) # Refresh billing snapshot every 60s
+  discard SetTimer(app.hwnd, TimerBillingId, 60000, nil)
 
   createThread(app.authInitThread, authInitWorker, app)
   app.authInitActive = true
 
-  # Launch Setup / Billing Account dialog automatically only when no billing account / API key is configured
   if app.cfg.needsOnboarding():
     discard PostMessageW(app.hwnd, WM_APP_ONBOARD, 0, 0)
 
@@ -1587,9 +2119,8 @@ proc runSpacefallUi*() =
     discard TranslateMessage(addr msg)
     discard DispatchMessageW(addr msg)
 
-  if app.hEditFont != nil:
-    discard DeleteObject(app.hEditFont)
-  if app.hEditBrush != nil:
-    discard DeleteObject(app.hEditBrush)
-  if app.hAppIcon != nil:
-    discard DestroyIcon(app.hAppIcon)
+  if app.hEditFont != nil: discard DeleteObject(app.hEditFont)
+  if app.hSmallEditFont != nil: discard DeleteObject(app.hSmallEditFont)
+  if app.hEditBrush != nil: discard DeleteObject(app.hEditBrush)
+  if app.hSetEditBrush != nil: discard DeleteObject(app.hSetEditBrush)
+  if app.hAppIcon != nil: discard DestroyIcon(app.hAppIcon)
