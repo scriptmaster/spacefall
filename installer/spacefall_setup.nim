@@ -7,7 +7,7 @@ import ../src/winapi
 const
   EmbeddedAppExe = staticRead("../spacefall.exe")
   EmbeddedReadme = staticRead("../README.md")
-  AppVersion = "0.2.0"
+  AppVersion = "0.3.0"
   UninstallSubKey = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Spacefall"
   SetupClassName = "SpacefallInstallerWindow"
 
@@ -325,7 +325,7 @@ proc runGuiSetup() =
       discard SendMessageW(result, WM_SETFONT, cast[WPARAM](if bold: ui.hFontBold else: ui.hFont), 1)
 
   discard mk("STATIC", "Spacefall v" & AppVersion, SS_LEFT, 22, 16, 440, 26, bold = true)
-  discard mk("STATIC", "Minimal chromeless Gemini Live voice & desktop agent (pure Nim + Win32).", SS_LEFT, 22, 44, 440, 20)
+  discard mk("STATIC", "Minimal chromeless Gemini Live voice && desktop agent (pure Nim).", SS_LEFT, 22, 44, 440, 20)
   discard mk("STATIC", "Install folder:", SS_LEFT, 22, 76, 120, 20)
   ui.hDirEdit = mk("EDIT", defaultInstallDir(), ES_AUTOHSCROLL or WS_TABSTOP or WS_BORDER, 22, 98, 440, 26, IdDirEdit)
 

@@ -1,6 +1,15 @@
-# Spacefall
+# Spacefall (v0.3.0)
 
 A minimalist, chromeless single-bar native Windows Skydive-like voice & desktop agent written **100% in Nim** using native Windows APIs (`user32`, `gdi32`, `gdiplus`, `dwmapi`, `winmm`, `winhttp`, `ole32`, `shell32`, `advapi32`, `ws2_32`) — zero Python, zero Node/Electron, zero external runtime DLLs.
+
+Showcase & live demo: **[spacefall.emeraldai.cloud](https://spacefall.emeraldai.cloud/)**
+
+## What's New in v0.3.0
+
+- **Skydive-Style Desktop Annotations**: Per-pixel alpha transparent click-through overlay (`UpdateLayeredWindow` + GDI+) letting Gemini Live draw glowing target boxes (`annotate_box`), directional arrows (`annotate_arrow`), focus circles (`annotate_circle`), and floating text callout pills (`annotate_text`) directly on the watched desktop, plus automatic teal click rings and **Clear Desktop Annotations** in the right-click menu.
+- **Silent-While-Talking Action Execution**: Detects active user speech (mic RMS & live transcript) and immediately suppresses/flushes verbal Gemini playback while you are still talking — never talking over you — while continuing to execute desktop tools and draw annotations in real time.
+- **Zero-Freeze Mic Startup & Background Warm-Up**: Pre-warms the `gcloud` OAuth token, WinHTTP session, and speaker output in the background on startup; both connecting and disconnecting run fully off the UI thread with an animated amber loading spinner around the mic button (<5 ms UI latency).
+- **Custom GDI+ Tabbed `( Activity ) ( Settings )` Drawer**: Expanded dark-glass drawer with full rounded rectangles, pill toggles, circle action buttons, and integrated Settings tab.
 
 ## Minimal Single-Bar Interface
 
@@ -14,7 +23,7 @@ Placed automatically at top-center of your **second monitor** (`560×54` px), fe
 - **Right — Mic Icon**: Click to connect with live voice or toggle microphone mute (pulses cyan when live, red slash when muted).
 - **Right-click anywhere on the bar**:
   - Connect / Disconnect, Mute / Unmute Mic
-  - Screen Vision, **Broadcast FPS** (`0.2`, `1`, `4`, `30`, `60` fps), Desktop Control, Idle Screen Commentary, **Early Action (2-3 Words / 1s)** incremental voice execution
+  - Screen Vision, **Broadcast FPS** (`0.2`, `1`, `4`, `30`, `60` fps), Desktop Control, Idle Screen Commentary, **Early Action (2-3 Words / 1s)** incremental voice execution, **Clear Desktop Annotations**
   - **Microphone** submenu showing active microphone and all WinMM inputs (hot-swappable mid-session)
   - Direct **Watch Monitor** picker showing full hardware PnP ID + EDID friendly names (with 3-second red marching-ants monitor highlight)
   - **Billing** submenu showing tokens + currencies (refreshed per minute & on menu open), **Currencies** submenu (0–2 max, recent currencies above **Other currencies**), **Change Billing Account / Setup...**, optional condensed stacked **Show Usage Beside Mic** display, and Reset Usage

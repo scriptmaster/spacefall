@@ -1,7 +1,7 @@
 ## Minimal single-bar chromeless Spacefall HUD (Icon + Textbox + Mic) with custom GDI+
 ## rounded tabbed drawer: ( Activity ) ( Settings ) — 100% pure Nim + Native Win32 API.
 import std/[locks, math, strutils, atomics, times]
-import winapi, config, gcloud_auth, screen_capture, audio, gemini_live
+import winapi, config, gcloud_auth, screen_capture, audio, gemini_live, annotations
 
 const
   WindowClassName = "SpacefallChromelessHUD"
@@ -21,6 +21,7 @@ const
   WM_APP_UPDATE* = WM_USER + 10
   WM_APP_ONBOARD* = WM_USER + 11
   WM_APP_SETTINGS_LOADED* = WM_USER + 12
+  WM_APP_DEMO_ANNOTATE* = WM_USER + 13
 
   # Context menu command IDs
   MenuConnect = 1001'u64
@@ -29,6 +30,7 @@ const
   MenuControl = 1004'u64
   MenuIdleSpeak = 1005'u64
   MenuEarlyAction = 1014'u64
+  MenuClearAnnots = 1015'u64
   MenuWatchMonBase = 2000'u64
   MenuMicDefault = 2999'u64
   MenuMicBase = 3000'u64
@@ -116,6 +118,7 @@ type
     monitors*: seq[MonitorInfo]
     hudMonitor*: MonitorInfo
     watchMonitor*: MonitorInfo
+    annotMgr*: AnnotationManager
     client*: GeminiLiveClient
 
     alwaysOnTop*: bool
@@ -132,6 +135,7 @@ type
     animPhase*: float32
     scrollOffset*: int
     connecting*: Atomic[bool]
+    disconnecting*: Atomic[bool]
 
     # Icon drag vs click tracking
     draggingIcon*: bool
@@ -171,6 +175,8 @@ type
     authInitActive*: bool
     connectThread*: Thread[AppUi]
     connectThreadActive*: bool
+    disconnectThread*: Thread[AppUi]
+    disconnectThreadActive*: bool
 
 var gApp*: AppUi
 
@@ -365,10 +371,12 @@ proc drawSpacefallIcon(g: GpGraphics, cx, cy, radius: cfloat, accent: uint32, pu
   fillCircle(g, cx, cy, coreR, accent)
   fillCircle(g, cx + radius * 0.42'f32, cy - radius * 0.42'f32, 1.6, ARGB(255, 255, 255, 255))
 
-proc drawMicIcon(g: GpGraphics, cx, cy: cfloat, live, muted, hovered: bool, micLevel: float32) =
+proc drawMicIcon(g: GpGraphics, cx, cy: cfloat, live, muted, loading, hovered: bool, micLevel, animPhase: float32) =
   let btnR = 17.0'f32
   let bgColor =
-    if live and not muted:
+    if loading:
+      ARGB(255, 68, 52, 18)
+    elif live and not muted:
       if hovered: ARGB(255, 20, 184, 166) else: ARGB(255, 13, 148, 136)
     elif live and muted:
       if hovered: ARGB(255, 136, 19, 55) else: ARGB(255, 88, 20, 42)
@@ -380,8 +388,17 @@ proc drawMicIcon(g: GpGraphics, cx, cy: cfloat, live, muted, hovered: bool, micL
 
   fillCircle(g, cx, cy, btnR, bgColor)
 
+  # Smooth animated loading spinner arc around the mic button while connecting
+  if loading:
+    var spinPen: GpPen = nil
+    if GdipCreatePen1(ARGB(255, 250, 204, 21), 2.4'f32, UnitPixel, addr spinPen) == 0:
+      let startDeg = (animPhase * 95.0'f32) mod 360.0'f32
+      discard GdipDrawArc(g, spinPen, cx - btnR + 1.5, cy - btnR + 1.5, (btnR - 1.5) * 2.0, (btnR - 1.5) * 2.0, startDeg, 125.0)
+      discard GdipDeletePen(spinPen)
+
   let strokeCol =
-    if live and not muted: ARGB(255, 255, 255, 255)
+    if loading: ARGB(255, 254, 240, 138)
+    elif live and not muted: ARGB(255, 255, 255, 255)
     elif live and muted: ARGB(255, 253, 164, 175)
     elif hovered: ARGB(255, 240, 246, 255)
     else: ARGB(255, 176, 190, 214)
@@ -394,7 +411,7 @@ proc drawMicIcon(g: GpGraphics, cx, cy: cfloat, live, muted, hovered: bool, micL
     discard GdipDrawLine(g, pen, cx - 3.8, cy + 8.6, cx + 3.8, cy + 8.6)
     discard GdipDeletePen(pen)
 
-  if live and muted:
+  if live and muted and not loading:
     var slashPen: GpPen = nil
     if GdipCreatePen1(ARGB(255, 251, 113, 133), 2.0'f32, UnitPixel, addr slashPen) == 0:
       discard GdipDrawLine(g, slashPen, cx - 8.0, cy - 8.0, cx + 8.0, cy + 8.0)
@@ -791,8 +808,10 @@ proc applyDraftSettings(app: AppUi) =
     if app.client.running.load():
       app.client.disconnect()
     app.client.cfg = app.cfg
+    var curAuth: GCloudAuth
     withLock(app.authLock):
-      app.client.auth = app.auth
+      curAuth = app.auth
+    app.client.setAuth(curAuth)
     app.client.setFps(app.cfg.fps)
   withLock(app.settingsLock):
     app.settingsCmdOut = "Saved to " & userConfigPath()
@@ -807,6 +826,8 @@ proc selectWatchMonitor*(app: AppUi, idx: int) =
   let clamped = ((idx mod app.monitors.len) + app.monitors.len) mod app.monitors.len
   app.watchMonitor = app.monitors[clamped]
   app.client.autoState.targetMonitor = app.watchMonitor.bounds
+  if app.annotMgr != nil:
+    app.annotMgr.setMonitorRect(app.watchMonitor.bounds)
   app.cfg.watchMonitor = if app.watchMonitor.isPrimary: "primary" else: "secondary"
   app.cfg.watchMonitorName =
     if app.watchMonitor.hardwareId.len > 0: app.watchMonitor.hardwareId
@@ -840,8 +861,15 @@ proc getPlaceholderCue(app: AppUi): string =
   if app.monitorNoticeText.len > 0 and uiNowMs() < app.monitorNoticeUntilMs:
     return app.monitorNoticeText
   let st = if app.client != nil: app.client.getState() else: lsDisconnected
+  if app.disconnecting.load():
+    return "Disconnecting..."
   if app.connecting.load() or st == lsConnecting:
-    return "Connecting [" & monName & "]..."
+    let stTxt = if app.client != nil: app.client.getStatusText() else: ""
+    if stTxt.len > 0:
+      if stTxt.startsWith("Loading") or stTxt.startsWith("Connecting"):
+        return stTxt
+      return "Loading: " & stTxt
+    return "Loading Gemini Live [" & monName & "]..."
   withLock(app.logLock):
     if app.lastCue.len > 0 and (st == lsError or st == lsActing):
       return app.lastCue
@@ -860,6 +888,7 @@ proc getPlaceholderCue(app: AppUi): string =
 # ---- Background Connect & Auth Workers ----
 
 proc connectWorker(app: AppUi) {.thread.} =
+  # Run connection strictly off the UI thread so clicking mic never freezes the UI
   let res = app.client.connect()
   app.connecting.store(false)
   if not res.ok:
@@ -867,25 +896,44 @@ proc connectWorker(app: AppUi) {.thread.} =
   if app.hwnd != nil:
     discard PostMessageW(app.hwnd, WM_APP_UPDATE, 0, 0)
 
+proc disconnectWorker(app: AppUi) {.thread.} =
+  app.client.disconnect()
+  app.disconnecting.store(false)
+  app.appendLog(lkSystem, "Disconnected.")
+  if app.hwnd != nil:
+    discard PostMessageW(app.hwnd, WM_APP_UPDATE, 0, 0)
+
 proc startConnect*(app: AppUi) =
-  if app.connecting.load() or (app.client != nil and app.client.running.load()):
+  if app.connecting.load() or app.disconnecting.load() or (app.client != nil and app.client.running.load()):
     return
   if app.connectThreadActive:
     joinThread(app.connectThread)
     app.connectThreadActive = false
   app.connecting.store(true)
-  app.appendLog(lkSystem, "Connecting (" & app.cfg.project & ")...")
+  app.client.setState(lsConnecting, "Connecting...")
+  app.appendLog(lkSystem, "Loading Gemini Live (" & app.cfg.project & ")...")
   createThread(app.connectThread, connectWorker, app)
   app.connectThreadActive = true
+  if app.hwnd != nil:
+    discard InvalidateRect(app.hwnd, nil, 0)
+  if app.hEdit != nil:
+    discard InvalidateRect(app.hEdit, nil, 1)
+
+proc startDisconnect*(app: AppUi) =
+  if app.disconnecting.load(): return
+  if app.disconnectThreadActive:
+    joinThread(app.disconnectThread)
+    app.disconnectThreadActive = false
+  app.disconnecting.store(true)
+  createThread(app.disconnectThread, disconnectWorker, app)
+  app.disconnectThreadActive = true
+  if app.hwnd != nil:
+    discard InvalidateRect(app.hwnd, nil, 0)
 
 proc toggleConnect*(app: AppUi) =
-  if app.connecting.load(): return
+  if app.connecting.load() or app.disconnecting.load(): return
   if app.client != nil and app.client.running.load():
-    app.client.disconnect()
-    app.appendLog(lkSystem, "Disconnected.")
-    discard InvalidateRect(app.hwnd, nil, 0)
-    if app.hEdit != nil:
-      discard InvalidateRect(app.hEdit, nil, 1)
+    app.startDisconnect()
   else:
     app.startConnect()
 
@@ -896,11 +944,13 @@ proc authInitWorker(app: AppUi) {.thread.} =
     if app.cfg.project.len == 0 and a.project.len > 0:
       app.cfg.project = a.project
   if app.client != nil:
-    app.client.auth = a
+    app.client.setAuth(a)
     if app.client.cfg.project.len == 0 and a.project.len > 0:
       app.client.cfg.project = a.project
+    # Pre-warm OAuth token, WinHTTP session, and speaker output in background!
+    app.client.warmup()
   if a.account.len > 0:
-    app.appendLog(lkSystem, "Ready: " & a.account & " (" & app.cfg.project & ")")
+    app.appendLog(lkSystem, "Warmed up: " & a.account & " (" & app.cfg.project & ")")
   elif a.gcloudBin.len == 0:
     app.appendLog(lkError, "gcloud CLI not found in PATH.")
   if app.hwnd != nil:
@@ -1141,7 +1191,8 @@ proc paintWindow*(app: AppUi, hdc: HDC, w, h: int32) =
         badgeX + padX, 18.0, innerW, 18.0, 17.5, ARGB(255, 167, 139, 250))
       drawTextTight(g, tokTxt, badgeX + padX, 36.0, innerW, 18.0, 17.0, ARGB(255, 205, 220, 245))
 
-  drawMicIcon(g, cfloat(w - 28), 27.0, isLive, micMuted, app.hovered == elMic, micLvl)
+  drawMicIcon(g, cfloat(w - 28), 27.0, isLive, micMuted, app.connecting.load() or st == lsConnecting,
+    app.hovered == elMic, micLvl, app.animPhase)
 
   # 2. Expanded Custom GDI+ Tabbed Drawer: ( Activity )  ( Settings )
   if app.drawerOpen and h > BarHeight + 30:
@@ -1458,6 +1509,7 @@ proc showContextMenu(app: AppUi) =
   addItem(hMenu, MenuControl, "Desktop Control (Click / Type)", ctrlOn)
   addItem(hMenu, MenuIdleSpeak, "Idle Screen Commentary", idleOn)
   addItem(hMenu, MenuEarlyAction, "Early Action (2-3 Words / 1s)", earlyOn)
+  addItem(hMenu, MenuClearAnnots, "Clear Desktop Annotations")
 
   # Microphone submenu directly above Watch monitor list
   let hMicSub = CreatePopupMenu()
@@ -1573,6 +1625,10 @@ proc showContextMenu(app: AppUi) =
     app.client.earlyActionOn.store(nextEarly)
     app.persistHudState()
     app.appendLog(lkSystem, if nextEarly: "Early incremental action ON (2-3 words / 1s)" else: "Early incremental action OFF")
+  of MenuClearAnnots:
+    if app.annotMgr != nil:
+      app.annotMgr.clearAll()
+    app.appendLog(lkSystem, "Desktop annotations cleared.")
   of MenuMicDefault:
     app.client.audioIn.selectDevice(WAVE_MAPPER)
     app.cfg.micName = ""
@@ -1779,7 +1835,6 @@ proc wndProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM): LRESULT {.s
         gApp.appendLog(lkSystem, if nextMuted: "Mic muted" else: "Mic live")
       else:
         gApp.client.audioIn.setMuted(false)
-        gApp.persistHudState()
         gApp.startConnect()
       discard InvalidateRect(hwnd, nil, 0)
       if gApp.hEdit != nil:
@@ -1882,6 +1937,15 @@ proc wndProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM): LRESULT {.s
     gApp.openDrawerToTab(dtSettings)
     return 0
 
+  of WM_APP_DEMO_ANNOTATE:
+    if gApp.annotMgr != nil:
+      gApp.annotMgr.clearAll()
+      gApp.annotMgr.addBox(120, 180, 310, 190, "Spacefall: Highlighted Target Region", "teal", 8000)
+      gApp.annotMgr.addArrow(580, 260, 445, 275, "Click or drag directly here", "cyan", 8000)
+      gApp.annotMgr.addCircle(720, 440, 52, "Active Focus Ring", "amber", 8000)
+      gApp.annotMgr.addText(500, 110, "Spacefall v0.3.0 — Live Skydive Desktop Annotations", "violet", 8000)
+    return 0
+
   of WM_APP_SETTINGS_LOADED:
     if wParam == 1'u64:
       # Auto-populate first open billing account & active project if draft is empty
@@ -1928,11 +1992,16 @@ proc wndProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM): LRESULT {.s
       discard KillTimer(gApp.hOverlay, TimerOverlayId)
       discard DestroyWindow(gApp.hOverlay)
       gApp.hOverlay = nil
+    if gApp.annotMgr != nil:
+      gApp.annotMgr.destroyOverlay()
     if gApp.client != nil:
       gApp.client.disconnect()
     if gApp.connectThreadActive:
       joinThread(gApp.connectThread)
       gApp.connectThreadActive = false
+    if gApp.disconnectThreadActive:
+      joinThread(gApp.disconnectThread)
+      gApp.disconnectThreadActive = false
     if gApp.authInitActive:
       joinThread(gApp.authInitThread)
       gApp.authInitActive = false
@@ -1960,6 +2029,7 @@ proc runSpacefallUi*() =
   initLock(app.authLock)
   initLock(app.settingsLock)
   app.connecting.store(false)
+  app.disconnecting.store(false)
   app.settingsBusy.store(false)
   app.activeTab = dtActivity
 
@@ -1988,9 +2058,10 @@ proc runSpacefallUi*() =
   if not matchedMon:
     app.watchMonitor = if app.cfg.watchMonitor == "secondary": getSecondaryMonitor(app.monitors) else: getPrimaryMonitor(app.monitors)
 
+  app.annotMgr = initAnnotationOverlay(app.watchMonitor.bounds)
   let onLogCb: UiNotifyCallback = proc(kind: LogKind, msg: string) {.gcsafe.} =
     app.appendLog(kind, msg)
-  app.client = newGeminiLiveClient(app.cfg, app.auth, app.watchMonitor.bounds, onLogCb)
+  app.client = newGeminiLiveClient(app.cfg, app.auth, app.watchMonitor.bounds, app.annotMgr, onLogCb)
 
   app.mics = enumerateMicrophones()
   if app.cfg.micName.len > 0:

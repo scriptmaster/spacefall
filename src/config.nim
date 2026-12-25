@@ -2,7 +2,7 @@
 import std/[os, strutils, parseopt]
 
 const
-  AppVersion* = "0.2.0"
+  AppVersion* = "0.3.0"
   UnsetPos* = -99999'i32
 
 type

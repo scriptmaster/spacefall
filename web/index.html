@@ -558,8 +558,8 @@
         <a href="#screenshots">Screenshots</a>
         <a href="#install">Install</a>
         <a href="https://github.com/scriptmaster/spacefall" target="_blank" rel="noopener">GitHub</a>
-        <a class="nav-cta" href="https://github.com/scriptmaster/spacefall/releases/download/v0.2.0/spacefall-setup.exe">
-          Download v0.2.0
+        <a class="nav-cta" href="https://github.com/scriptmaster/spacefall/releases/download/v0.3.0/spacefall-setup.exe">
+          Download v0.3.0
         </a>
       </nav>
     </div>
@@ -572,16 +572,17 @@
         <img class="hero-emblem" src="./favicon.svg" alt="Spacefall Orbital Emblem" />
         <div class="pill-badge">
           <span class="pill-dot"></span>
-          v0.2.0 &bull; 100% Pure Nim + Native Win32 &bull; Zero Electron / Zero Python
+          v0.3.0 &bull; 100% Pure Nim + Native Win32 &bull; Zero Electron / Zero Python
         </div>
-        <h1>A Chromeless Gemini Live<br />Desktop Agent in 1.1 MB.</h1>
+        <h1>A Chromeless Gemini Live<br />Desktop Agent in 1.3 MB.</h1>
         <p class="lead">
-          Spacefall floats as a razor-minimal single bar on your second monitor, watches your primary display,
-          listens continuously with early 2–3 word voice execution, and controls Windows natively via Vertex AI or Gemini Live API.
+          Spacefall floats as a razor-minimal single bar on your second monitor, watches your active display,
+          acts silently while you're still talking, draws Skydive-style annotations directly on your desktop,
+          and warms up connections in the background for zero-freeze voice startup.
         </p>
         <div class="hero-actions">
-          <a class="btn btn-primary" href="https://github.com/scriptmaster/spacefall/releases/download/v0.2.0/spacefall-setup.exe">
-            &#11015; Download Windows Installer (v0.2.0)
+          <a class="btn btn-primary" href="https://github.com/scriptmaster/spacefall/releases/download/v0.3.0/spacefall-setup.exe">
+            &#11015; Download Windows Installer (v0.3.0)
           </a>
           <a class="btn btn-secondary" href="https://github.com/scriptmaster/spacefall" target="_blank" rel="noopener">
             &#128279; GitHub Repository
@@ -593,7 +594,7 @@
 
         <div class="stats-strip">
           <div class="stat-box">
-            <div class="stat-val">1.1 MB</div>
+            <div class="stat-val">1.3 MB</div>
             <div class="stat-lbl">Single Native Win32 Binary</div>
           </div>
           <div class="stat-box">
@@ -620,23 +621,24 @@
     <section id="demo">
       <div class="container">
         <div class="sec-head">
-          <div class="sec-kicker">Live Walkthrough</div>
+          <div class="sec-kicker">Live Walkthrough &bull; v0.3.0</div>
           <h2>See Spacefall in Action</h2>
-          <p>Captured directly on a dual-monitor Windows 11 workstation — chromeless HUD, clockwise red marching-ants monitor switch, condensed currency badges, activity drawer, onboarding dialog, and native installer.</p>
+          <p>Captured directly on a dual-monitor Windows 11 workstation — chromeless HUD, clockwise red marching-ants monitor switch, live Skydive desktop annotations, condensed currency badges, custom GDI+ tabbed drawer, and native installer.</p>
         </div>
         <div class="demo-shell">
-          <video id="demoVideo" controls autoplay muted loop playsinline poster="./assets/shot-01-hud-minimal.png">
+          <video id="demoVideo" controls autoplay muted loop playsinline poster="./assets/shot-09-annotations.png">
             <source src="./assets/demo.mp4" type="video/mp4" />
           </video>
           <div class="chapter-bar">
             <button class="chap-btn active" data-time="0">1. Minimal Bar</button>
             <button class="chap-btn" data-time="2.3">2. Marching-Ants Switch</button>
-            <button class="chap-btn" data-time="5.0">3. 2-Currency Stack</button>
-            <button class="chap-btn" data-time="7.2">4. 1-Currency Stack</button>
-            <button class="chap-btn" data-time="9.0">5. Tokens Only</button>
-            <button class="chap-btn" data-time="10.8">6. Activity Drawer</button>
-            <button class="chap-btn" data-time="13.0">7. Setup Dialog</button>
-            <button class="chap-btn" data-time="15.6">8. Native Installer</button>
+            <button class="chap-btn" data-time="5.0">3. Desktop Annotations</button>
+            <button class="chap-btn" data-time="7.8">4. 2-Currency Stack</button>
+            <button class="chap-btn" data-time="9.8">5. 1-Currency Stack</button>
+            <button class="chap-btn" data-time="11.6">6. Tokens Only</button>
+            <button class="chap-btn" data-time="13.4">7. Activity Tab</button>
+            <button class="chap-btn" data-time="15.7">8. Settings Tab</button>
+            <button class="chap-btn" data-time="18.3">9. Native Installer</button>
           </div>
         </div>
       </div>
@@ -661,23 +663,23 @@
 
           <div class="card">
             <div class="card-icon violet">&#9889;</div>
-            <h3>Early 2–3 Word &amp; 1s Incremental Actions</h3>
-            <p>Begins acting on your first 2–3 clear words instead of waiting for sentence end, then streams 1-second incremental updates carrying your full utterance from word 1 — pivoting instantly if you change direction mid-sentence.</p>
-            <div class="tag-row"><span class="mini-tag">2–3 Words</span><span class="mini-tag">+1s Cadence</span><span class="mini-tag">Mid-Sentence Pivot</span></div>
+            <h3>Silent-While-Talking &amp; Early Actions</h3>
+            <p>Never speaks over you while you're still talking — stays completely silent during active speech while immediately executing safe desktop actions and annotations on your first 2–3 words with 1-second incremental context updates.</p>
+            <div class="tag-row"><span class="mini-tag">Silent Speech Gate</span><span class="mini-tag">2–3 Words / 1s</span><span class="mini-tag">Mid-Sentence Pivot</span></div>
           </div>
 
           <div class="card">
             <div class="card-icon cyan">&#127908;</div>
-            <h3>Full-Duplex Voice &amp; Hot-Swap Mics</h3>
-            <p>16 kHz PCM microphone streaming + 24 kHz native Gemini audio playback via <code>winmm.dll</code> with instant barge-in flush. Enumerates all WinMM microphones and hot-swaps mid-call without dropping the session.</p>
-            <div class="tag-row"><span class="mini-tag">16kHz / 24kHz PCM</span><span class="mini-tag">Barge-In</span><span class="mini-tag">Hot-Swap</span></div>
+            <h3>Pre-Warmed Zero-Freeze Voice &amp; Hot-Swap Mics</h3>
+            <p>Pre-warms OAuth tokens, WinHTTP sessions, and speaker output in the background so clicking the mic shows an animated loading spinner with zero UI freeze (&lt;5 ms latency). Hot-swap any WinMM microphone mid-call.</p>
+            <div class="tag-row"><span class="mini-tag">Background Warm-Up</span><span class="mini-tag">0 UI Freeze</span><span class="mini-tag">Hot-Swap</span></div>
           </div>
 
           <div class="card">
             <div class="card-icon amber">&#128433;</div>
-            <h3>Native Windows Desktop Control</h3>
-            <p>Function-calling tools over normalized 0..1000 coordinates: <code>click</code>, <code>move_mouse</code>, <code>drag</code>, <code>scroll</code>, Unicode <code>type_text</code>, <code>press_key</code> chords, <code>open_app</code>, and <code>get_active_window</code>.</p>
-            <div class="tag-row"><span class="mini-tag">SendInput</span><span class="mini-tag">ShellExecuteW</span><span class="mini-tag">Esc Kill Switch</span></div>
+            <h3>Desktop Control &amp; Skydive Annotations</h3>
+            <p>Native <code>SendInput</code> automation plus per-pixel alpha <code>UpdateLayeredWindow</code> desktop annotations: draw glowing target boxes, arrows, focus rings, and floating callout pills directly on your watched screen.</p>
+            <div class="tag-row"><span class="mini-tag">UpdateLayeredWindow</span><span class="mini-tag">Boxes / Arrows / Text</span><span class="mini-tag">Esc Kill Switch</span></div>
           </div>
 
           <div class="card">
@@ -711,7 +713,7 @@
           <div class="card">
             <div class="card-icon amber">&#128190;</div>
             <h3>Per-User Persistence &amp; Native Installer</h3>
-            <p>Stores HUD &amp; Settings window positions, watched monitor, mic, FPS, and currencies per Windows account in <code>%APPDATA%\Spacefall\spacefall.ini</code>. Ships as a single 1.5 MB pure-Nim installer with COM shortcuts &amp; uninstall.</p>
+            <p>Stores HUD &amp; Settings window positions, watched monitor, mic, FPS, and currencies per Windows account in <code>%APPDATA%\Spacefall\spacefall.ini</code>. Ships as a single 1.7 MB pure-Nim installer with COM shortcuts &amp; uninstall.</p>
             <div class="tag-row"><span class="mini-tag">%APPDATA% INI</span><span class="mini-tag">Multi-User</span><span class="mini-tag">IShellLinkW</span></div>
           </div>
         </div>
@@ -744,10 +746,18 @@
             </div>
           </div>
 
+          <div class="shot-card" data-caption="Spacefall v0.3.0 draws live Skydive-style glowing boxes, cyan arrows, amber focus rings, and floating callout pills directly over your desktop using click-through per-pixel alpha GDI+ rendering.">
+            <div class="shot-img-wrap"><img src="./assets/shot-09-annotations.png" alt="Live Skydive-style desktop annotations overlay" loading="lazy" /></div>
+            <div class="shot-meta">
+              <h4>3. Live Skydive Desktop Annotations (v0.3.0)</h4>
+              <p>Click-through per-pixel alpha boxes, arrows, focus rings, and floating callout pills drawn right on your desktop.</p>
+            </div>
+          </div>
+
           <div class="shot-card" data-caption="Condensed Impact stacked 2-currency badge (₹0.00 / $0.000 / 0t) with 1px horizontal padding and 0px vertical margin right beside the mic.">
             <div class="shot-img-wrap"><img src="./assets/shot-02-badge-2cur.png" alt="2-currency condensed stacked badge beside mic" loading="lazy" /></div>
             <div class="shot-meta">
-              <h4>3. Stacked 2-Currency + Tokens Badge</h4>
+              <h4>4. Stacked 2-Currency + Tokens Badge</h4>
               <p>Two active currencies (INR + USD) stacked over tokens in condensed Impact typography.</p>
             </div>
           </div>
@@ -755,7 +765,7 @@
           <div class="shot-card" data-caption="Condensed 1-currency mode (₹0.00 over 0t) filling the full 54px bar height with zero vertical margin.">
             <div class="shot-img-wrap"><img src="./assets/shot-03-badge-1cur.png" alt="1-currency condensed stacked badge" loading="lazy" /></div>
             <div class="shot-meta">
-              <h4>4. Stacked 1-Currency + Tokens Badge</h4>
+              <h4>5. Stacked 1-Currency + Tokens Badge</h4>
               <p>Toggle any 1 currency from Recent or Other currencies for taller single-currency readability.</p>
             </div>
           </div>
@@ -763,7 +773,7 @@
           <div class="shot-card" data-caption="0-currency mode displaying bold tall tokens (0t) beside the mic while keeping maximum textbox width.">
             <div class="shot-img-wrap"><img src="./assets/shot-08-badge-0cur.png" alt="0-currency tokens-only badge" loading="lazy" /></div>
             <div class="shot-meta">
-              <h4>5. Tokens-Only Mode (0 Currencies)</h4>
+              <h4>6. Tokens-Only Mode (0 Currencies)</h4>
               <p>Uncheck both currencies to show bold tall token counts with minimal horizontal footprint.</p>
             </div>
           </div>
@@ -771,7 +781,7 @@
           <div class="shot-card" data-caption="Double-clicking the Spacefall emblem expands the custom GDI+ rounded Activity drawer with pill quick-controls, circle buttons, and live transcript feed.">
             <div class="shot-img-wrap"><img src="./assets/shot-05-drawer-open.png" alt="Expanded custom GDI+ Activity tab drawer" loading="lazy" /></div>
             <div class="shot-meta">
-              <h4>6. Custom GDI+ ( Activity ) Tab Drawer</h4>
+              <h4>7. Custom GDI+ ( Activity ) Tab Drawer</h4>
               <p>Full rounded pill toggles, circle icon buttons, and scrollable dark-glass transcript feed.</p>
             </div>
           </div>
@@ -779,15 +789,15 @@
           <div class="shot-card" data-caption="Click the ( Settings ) pill tab right inside the drawer to sign in with Google, pick Organization, Billing Account, Project, Region, Microphone, or run setup commands — all custom GDI+ rounded cards.">
             <div class="shot-img-wrap"><img src="./assets/shot-06-settings-dialog.png" alt="Custom GDI+ Settings tab inside drawer" loading="lazy" /></div>
             <div class="shot-meta">
-              <h4>7. Custom GDI+ ( Settings ) Tab Inside Drawer</h4>
+              <h4>8. Custom GDI+ ( Settings ) Tab Inside Drawer</h4>
               <p>Zero clunky Windows gray boxes — full rounded selector cards, pill switches, and inline command runner.</p>
             </div>
           </div>
 
-          <div class="shot-card" data-caption="Standalone 1.5 MB pure-Nim native Windows Installer with embedded spacefall.exe, COM shortcuts, and Add/Remove Programs uninstaller.">
-            <div class="shot-img-wrap"><img src="./assets/shot-07-installer.png" alt="Pure-Nim native Windows Installer" loading="lazy" /></div>
+          <div class="shot-card" data-caption="Standalone pure-Nim native Windows Installer v0.3.0 with embedded spacefall.exe, COM shortcuts, and Add/Remove Programs uninstaller.">
+            <div class="shot-img-wrap"><img src="./assets/shot-07-installer.png" alt="Pure-Nim native Windows Installer v0.3.0" loading="lazy" /></div>
             <div class="shot-meta">
-              <h4>8. Pure-Nim Native Windows Installer</h4>
+              <h4>9. Pure-Nim Native Windows Installer (v0.3.0)</h4>
               <p>Zero third-party installer frameworks — single-file setup with Start Menu/Desktop shortcuts and silent <code>/S</code> mode.</p>
             </div>
           </div>
@@ -815,21 +825,21 @@
         <div class="card">
           <div class="sec-kicker" style="text-align:left;margin-bottom:6px;">Get Started</div>
           <h3>Install or Build from Pure Nim Source</h3>
-          <p>Download the pre-built <code>v0.2.0</code> Windows installer or compile directly from source with Nim 2.x:</p>
+          <p>Download the pre-built <code>v0.3.0</code> Windows installer or compile directly from source with Nim 2.x:</p>
           <pre>git clone https://github.com/scriptmaster/spacefall.git
 cd spacefall
 
-# Compile Spacefall (1.1 MB native Win32 app)
+# Compile Spacefall (native Win32 app)
 nim c -d:release --app:gui -o:spacefall.exe src/spacefall.nim
 
 # Compile single-file native Windows installer
 nim c -d:release --app:gui -o:dist/spacefall-setup.exe installer/spacefall_setup.nim</pre>
           <div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:18px;">
-            <a class="btn btn-primary" href="https://github.com/scriptmaster/spacefall/releases/download/v0.2.0/spacefall-setup.exe">
+            <a class="btn btn-primary" href="https://github.com/scriptmaster/spacefall/releases/download/v0.3.0/spacefall-setup.exe">
               Download spacefall-setup.exe
             </a>
-            <a class="btn btn-secondary" href="https://github.com/scriptmaster/spacefall/releases/tag/v0.2.0" target="_blank" rel="noopener">
-              Release Notes v0.2.0
+            <a class="btn btn-secondary" href="https://github.com/scriptmaster/spacefall/releases/tag/v0.3.0" target="_blank" rel="noopener">
+              Release Notes v0.3.0
             </a>
           </div>
         </div>
@@ -841,7 +851,7 @@ nim c -d:release --app:gui -o:dist/spacefall-setup.exe installer/spacefall_setup
     <div class="container footer-inner">
       <div class="brand" style="font-size:0.95rem;">
         <img src="./favicon.svg" alt="Spacefall icon" style="width:26px;height:26px;" />
-        <span>SPACEFALL v0.2.0</span>
+        <span>SPACEFALL v0.3.0</span>
       </div>
       <div>Built 100% in Nim &amp; Native Windows API &bull; Hosted on EmeraldAI Cloud</div>
       <div class="footer-links">

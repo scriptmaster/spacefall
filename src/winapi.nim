@@ -221,6 +221,12 @@ type
     bmiHeader*: BITMAPINFOHEADER
     bmiColors*: array[1, RGBQUAD]
 
+  BLENDFUNCTION* {.bycopy.} = object
+    BlendOp*: BYTE
+    BlendFlags*: BYTE
+    SourceConstantAlpha*: BYTE
+    AlphaFormat*: BYTE
+
   # WinMM audio
   WAVEFORMATEX* {.packed, bycopy.} = object
     wFormatTag*: WORD
@@ -424,6 +430,9 @@ const
 
   LWA_COLORKEY* = 0x00000001'u32
   LWA_ALPHA* = 0x00000002'u32
+  ULW_ALPHA* = 0x00000002'u32
+  AC_SRC_OVER* = 0x00'u8
+  AC_SRC_ALPHA* = 0x01'u8
 
   # Window messages
   WM_CREATE* = 0x0001'u32
@@ -731,6 +740,8 @@ proc GetWindowRect*(hWnd: HWND, lpRect: ptr RECT): BOOL {.dynlib: "user32.dll", 
 proc SetWindowPos*(hWnd: HWND, hWndInsertAfter: HWND, X, Y, cx, cy: INT, uFlags: UINT): BOOL {.dynlib: "user32.dll", importc.}
 proc MoveWindow*(hWnd: HWND, X, Y, nWidth, nHeight: INT, bRepaint: BOOL): BOOL {.dynlib: "user32.dll", importc.}
 proc SetLayeredWindowAttributes*(hWnd: HWND, crKey: COLORREF, bAlpha: BYTE, dwFlags: DWORD): BOOL {.dynlib: "user32.dll", importc.}
+proc UpdateLayeredWindow*(hWnd: HWND, hdcDst: HDC, pptDst: ptr POINT, psize: ptr SIZE,
+  hdcSrc: HDC, pptSrc: ptr POINT, crKey: COLORREF, pblend: ptr BLENDFUNCTION, dwFlags: DWORD): BOOL {.dynlib: "user32.dll", importc.}
 proc LoadCursorW*(hInstance: HINSTANCE, lpCursorName: PCWSTR): HCURSOR {.dynlib: "user32.dll", importc.}
 proc SetCursor*(hCursor: HCURSOR): HCURSOR {.dynlib: "user32.dll", importc.}
 proc SetTimer*(hWnd: HWND, nIDEvent: uint64, uElapse: UINT, lpTimerFunc: pointer): uint64 {.dynlib: "user32.dll", importc.}
@@ -781,6 +792,7 @@ proc DwmSetWindowAttribute*(hwnd: HWND, dwAttribute: DWORD, pvAttribute: pointer
 proc CreateCompatibleDC*(hdc: HDC): HDC {.dynlib: "gdi32.dll", importc.}
 proc DeleteDC*(hdc: HDC): BOOL {.dynlib: "gdi32.dll", importc.}
 proc CreateCompatibleBitmap*(hdc: HDC, cx, cy: INT): HBITMAP {.dynlib: "gdi32.dll", importc.}
+proc CreateDIBSection*(hdc: HDC, pbmi: ptr BITMAPINFO, usage: UINT, ppvBits: ptr pointer, hSection: HANDLE, offset: DWORD): HBITMAP {.dynlib: "gdi32.dll", importc.}
 proc SelectObject*(hdc: HDC, h: HGDIOBJ): HGDIOBJ {.dynlib: "gdi32.dll", importc.}
 proc DeleteObject*(ho: HGDIOBJ): BOOL {.dynlib: "gdi32.dll", importc.}
 proc BitBlt*(hdc: HDC, x, y, cx, cy: INT, hdcSrc: HDC, x1, y1: INT, rop: DWORD): BOOL {.dynlib: "gdi32.dll", importc.}
@@ -870,6 +882,7 @@ proc GdipFillEllipse*(graphics: GpGraphics, brush: GpBrush, x, y, width, height:
 proc GdipDrawEllipse*(graphics: GpGraphics, pen: GpPen, x, y, width, height: cfloat): INT {.dynlib: "gdiplus.dll", importc.}
 proc GdipDrawLine*(graphics: GpGraphics, pen: GpPen, x1, y1, x2, y2: cfloat): INT {.dynlib: "gdiplus.dll", importc.}
 proc GdipDrawArc*(graphics: GpGraphics, pen: GpPen, x, y, width, height, startAngle, sweepAngle: cfloat): INT {.dynlib: "gdiplus.dll", importc.}
+proc GdipFillPolygon*(graphics: GpGraphics, brush: GpBrush, points: pointer, count: INT, fillMode: INT): INT {.dynlib: "gdiplus.dll", importc.}
 proc GdipCreatePath*(brushMode: INT, path: ptr GpPath): INT {.dynlib: "gdiplus.dll", importc.}
 proc GdipDeletePath*(path: GpPath): INT {.dynlib: "gdiplus.dll", importc.}
 proc GdipAddPathArc*(path: GpPath, x, y, width, height, startAngle, sweepAngle: cfloat): INT {.dynlib: "gdiplus.dll", importc.}
