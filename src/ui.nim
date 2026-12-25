@@ -62,6 +62,7 @@ type
   UiElemId = enum
     elNone
     elIcon
+    elUsageBadge
     elMic
     elTabActivity
     elTabSettings
@@ -260,102 +261,6 @@ proc drawTextGdip(g: GpGraphics, text: string, x, y, w, h: cfloat,
     var rc = RectF(X: x, Y: y, Width: w, Height: h)
     discard GdipDrawString(g, addr txtW[0], INT(txtW.len - 1), fnt, addr rc, fmt, brush)
     discard GdipDeleteBrush(brush)
-
-proc hasImpactGlyphs(s: string): bool =
-  for c in s:
-    if ord(c) >= 128:
-      return false
-  return true
-
-proc drawTextTight(g: GpGraphics, text: string, x, y, w, h: cfloat,
-                   size: cfloat, color: uint32,
-                   hAlign = StringAlignmentCenter, vAlign = StringAlignmentCenter,
-                   fontName = "Impact", bold = false) =
-  if text.len == 0:
-    return
-  let fnW = toWide(fontName)
-  var fam: GpFontFamily = nil
-  if GdipCreateFontFamilyFromName(addr fnW[0], nil, addr fam) != 0 or fam == nil:
-    let fbW = toWide("Segoe UI")
-    if GdipCreateFontFamilyFromName(addr fbW[0], nil, addr fam) != 0 or fam == nil:
-      return
-  defer: discard GdipDeleteFontFamily(fam)
-
-  var fnt: GpFont = nil
-  let style = if bold: FontStyleBold else: FontStyleRegular
-  if GdipCreateFont(fam, size, style, UnitPixel, addr fnt) != 0 or fnt == nil:
-    return
-  defer: discard GdipDeleteFont(fnt)
-
-  var genFmt: GpStringFormat = nil
-  var fmt: GpStringFormat = nil
-  if GdipStringFormatGetGenericTypographic(addr genFmt) == 0 and genFmt != nil:
-    discard GdipCloneStringFormat(genFmt, addr fmt)
-  if fmt == nil:
-    if GdipCreateStringFormat(0, 0, addr fmt) != 0 or fmt == nil:
-      return
-  defer: discard GdipDeleteStringFormat(fmt)
-
-  discard GdipSetStringFormatAlign(fmt, hAlign)
-  discard GdipSetStringFormatLineAlign(fmt, vAlign)
-  discard GdipSetStringFormatFlags(fmt, 0x00005000'i32) # NoWrap | NoClip
-
-  var brush: GpSolidFill = nil
-  if GdipCreateSolidFill(color, addr brush) == 0 and brush != nil:
-    let txtW = toWide(text)
-    var rc = RectF(X: x, Y: y, Width: w, Height: h)
-    discard GdipDrawString(g, addr txtW[0], INT(txtW.len - 1), fnt, addr rc, fmt, brush)
-    discard GdipDeleteBrush(brush)
-
-proc measureTightWidth(g: GpGraphics, text: string, size: cfloat, fontName = "Impact", bold = false): cfloat =
-  if text.len == 0: return 0.0'f32
-  let fnW = toWide(fontName)
-  var fam: GpFontFamily = nil
-  if GdipCreateFontFamilyFromName(addr fnW[0], nil, addr fam) != 0 or fam == nil:
-    let fbW = toWide("Segoe UI")
-    if GdipCreateFontFamilyFromName(addr fbW[0], nil, addr fam) != 0 or fam == nil:
-      return cfloat(text.len) * size * 0.5'f32
-  defer: discard GdipDeleteFontFamily(fam)
-  var fnt: GpFont = nil
-  let style = if bold: FontStyleBold else: FontStyleRegular
-  if GdipCreateFont(fam, size, style, UnitPixel, addr fnt) != 0 or fnt == nil:
-    return cfloat(text.len) * size * 0.5'f32
-  defer: discard GdipDeleteFont(fnt)
-  var genFmt: GpStringFormat = nil
-  var fmt: GpStringFormat = nil
-  if GdipStringFormatGetGenericTypographic(addr genFmt) == 0 and genFmt != nil:
-    discard GdipCloneStringFormat(genFmt, addr fmt)
-  if fmt == nil:
-    discard GdipCreateStringFormat(0, 0, addr fmt)
-  defer:
-    if fmt != nil: discard GdipDeleteStringFormat(fmt)
-  let txtW = toWide(text)
-  var layout = RectF(X: 0, Y: 0, Width: 300, Height: 60)
-  var bounds: RectF
-  if GdipMeasureString(g, addr txtW[0], INT(txtW.len - 1), fnt, addr layout, fmt, addr bounds, nil, nil) == 0:
-    return bounds.Width
-  return cfloat(text.len) * size * 0.5'f32
-
-proc drawCurrencyTight(g: GpGraphics, cfg: SpacefallConfig, code: string, usdAmount: float64,
-                       x, y, w, h, size: cfloat, color: uint32) =
-  let c = findCurrency(code)
-  let rate = if c.code == "INR": cfg.usdToInr else: c.perUsd
-  let val = usdAmount * rate
-  let decs = if c.decimals >= 3 and val >= 0.10: 2 else: c.decimals
-  let numStr = formatFloat(val, ffDecimal, decs)
-  if hasImpactGlyphs(c.symbol) or c.symbol in ["€", "£", "¥"]:
-    drawTextTight(g, c.symbol & numStr, x, y, w, h, size, color,
-      hAlign = StringAlignmentCenter, vAlign = StringAlignmentCenter, fontName = "Impact")
-  else:
-    let symSize = size * 0.88'f32
-    let symW = measureTightWidth(g, c.symbol, symSize, "Segoe UI", bold = true)
-    let numW = measureTightWidth(g, numStr, size, "Impact", bold = false)
-    let totalW = symW + numW
-    let startX = x + max(0.0'f32, (w - totalW) * 0.5'f32)
-    drawTextTight(g, c.symbol, startX, y, symW + 2.0, h, symSize, color,
-      hAlign = StringAlignmentNear, vAlign = StringAlignmentCenter, fontName = "Segoe UI", bold = true)
-    drawTextTight(g, numStr, startX + symW, y, numW + 2.0, h, size, color,
-      hAlign = StringAlignmentNear, vAlign = StringAlignmentCenter, fontName = "Impact", bold = false)
 
 # ---- Spacefall Vector Emblem & Mic Icon & Circle Tool Icons ----
 
@@ -873,12 +778,43 @@ proc switchWatchMonitor*(app: AppUi) =
       break
   app.selectWatchMonitor(curIdx + 1)
 
+proc drawUsageThin(g: GpGraphics, text: string, x, y, w, h, size: cfloat, color: uint32) =
+  ## Thin, small, subtly greyed-out secondary typography for stacked currency & token counts.
+  if text.len == 0: return
+  var fam: GpFontFamily = nil
+  let lightW = toWide("Segoe UI Light")
+  if GdipCreateFontFamilyFromName(addr lightW[0], nil, addr fam) != 0 or fam == nil:
+    let fbW = toWide("Segoe UI")
+    if GdipCreateFontFamilyFromName(addr fbW[0], nil, addr fam) != 0 or fam == nil:
+      return
+  defer: discard GdipDeleteFontFamily(fam)
+
+  var fnt: GpFont = nil
+  if GdipCreateFont(fam, size, FontStyleRegular, UnitPixel, addr fnt) != 0 or fnt == nil:
+    return
+  defer: discard GdipDeleteFont(fnt)
+
+  var fmt: GpStringFormat = nil
+  if GdipCreateStringFormat(0, 0, addr fmt) != 0 or fmt == nil:
+    return
+  defer: discard GdipDeleteStringFormat(fmt)
+  discard GdipSetStringFormatAlign(fmt, StringAlignmentCenter)
+  discard GdipSetStringFormatLineAlign(fmt, StringAlignmentCenter)
+  discard GdipSetStringFormatFlags(fmt, 0x00005000'i32) # NoWrap | NoClip
+
+  var brush: GpSolidFill = nil
+  if GdipCreateSolidFill(color, addr brush) == 0 and brush != nil:
+    let txtW = toWide(text)
+    var rc = RectF(X: x, Y: y, Width: w, Height: h)
+    discard GdipDrawString(g, addr txtW[0], INT(txtW.len - 1), fnt, addr rc, fmt, brush)
+    discard GdipDeleteBrush(brush)
+
 proc formatHudPlaceholder*(monName: string, st: LiveState, debugMode: bool,
                            connecting, disconnecting, micMuted: bool,
-                           statusText, monitorNotice, userText, toolCue, errCue: string): string =
+                           statusText, monitorNotice, goalText, toolCue, errCue: string): string =
   ## Formats the HUD textbox placeholder.
   ## Unless debugMode is ON, never shows internal tool progress (take_screenshot, click, Acting...)
-  ## — only shows what the user is talking or typing (or clean idle/listening cue).
+  ## — shows the user's current goal (Goal: ...) instead of raw mid-speech text or monitor/mic clutter.
   if monitorNotice.len > 0:
     return monitorNotice
   if disconnecting:
@@ -888,21 +824,21 @@ proc formatHudPlaceholder*(monName: string, st: LiveState, debugMode: bool,
       if statusText.startsWith("Loading") or statusText.startsWith("Connecting"):
         return statusText
       return "Loading: " & statusText
-    return "Loading Gemini Live [" & monName & "]..."
+    return "Loading Gemini Live..."
   if st == lsError:
     if errCue.len > 0: return errCue
     return "Connection error — click icon to retry"
   if debugMode and st == lsActing:
     if toolCue.len > 0: return toolCue
     return "Acting on " & monName & "..."
-  if userText.len > 0:
-    return userText
+  if goalText.len > 0:
+    return "Goal: " & goalText
   case st
   of lsLive, lsActing:
-    if micMuted: return "Live [" & monName & ", muted] — type..."
-    else: return "Listening [" & monName & "] — speak or type..."
+    if micMuted: return "Live (muted) — type a goal..."
+    else: return "Listening — speak or type a goal..."
   else:
-    return "Ask Spacefall [" & monName & "]..."
+    return "Ask Spacefall..."
 
 proc getPlaceholderCue(app: AppUi): string =
   let monName = app.watchMonitorFullName()
@@ -912,16 +848,15 @@ proc getPlaceholderCue(app: AppUi): string =
   let dbgOn = app.client != nil and app.client.debugMode.load()
   let stTxt = if app.client != nil: app.client.getStatusText() else: ""
   let muted = app.client != nil and app.client.audioIn.isMuted()
-  var uTxt, tCue, eCue: string
+  let goalTxt = if app.client != nil: app.client.getCurrentGoal() else: ""
+  var tCue, eCue: string
   withLock(app.logLock):
-    if app.lastUserText.len > 0 and now < app.lastUserTextUntilMs:
-      uTxt = app.lastUserText
     tCue = app.lastToolCue
     eCue = app.lastErrCue
   formatHudPlaceholder(
     monName, st, dbgOn,
     app.connecting.load(), app.disconnecting.load(), muted,
-    stTxt, monNotice, uTxt, tCue, eCue
+    stTxt, monNotice, goalTxt, tCue, eCue
   )
 
 # ---- Background Connect & Auth Workers ----
@@ -1000,11 +935,15 @@ proc submitInputText*(app: AppUi) =
   let txt = getEditText(app.hEdit)
   if txt.len > 0:
     setEditText(app.hEdit, "")
+    if app.client != nil:
+      app.client.setUserGoal(txt, resetSteps = true)
     if app.client.running.load() and app.client.setupReady.load():
       discard app.client.sendTextPrompt(txt)
     else:
       app.client.queuePrompt(txt)
       app.startConnect()
+    if app.hEdit != nil:
+      discard InvalidateRect(app.hEdit, nil, 1)
 
 # ---- Billing, Currencies & Layout ----
 
@@ -1029,9 +968,9 @@ proc usageBadgeWidth(app: AppUi): int32 =
     let rate = if c.code == "INR": app.cfg.usdToInr else: c.perUsd
     let val = app.billingSnapshot.usd * rate
     let decs = if c.decimals >= 3 and val >= 0.10: 2 else: c.decimals
-    let glyphs = 1 + formatFloat(val, ffDecimal, decs).len
+    let glyphs = c.symbol.len + formatFloat(val, ffDecimal, decs).len
     if glyphs > maxLen: maxLen = glyphs
-  return clamp(int32(maxLen * 8 + 8), 40'i32, 82'i32)
+  return clamp(int32(maxLen * 6 + 10), 40'i32, 72'i32)
 
 proc toggleCurrencySelection(app: AppUi, code: string) =
   let up = code.toUpperAscii()
@@ -1064,6 +1003,11 @@ proc updateLayout*(app: AppUi, w, h: int32) =
   app.hitElems.setLen(0)
   app.hitElems.add(HitElem(id: elIcon, rect: app.iconRect))
   app.hitElems.add(HitElem(id: elMic, rect: app.micRect))
+
+  if app.showUsageBadge:
+    let bw = app.usageBadgeWidth()
+    let bx = w - 49 - bw
+    app.hitElems.add(HitElem(id: elUsageBadge, rect: RECT(left: bx, top: 5, right: bx + bw, bottom: BarHeight - 5)))
 
   if app.hEdit != nil:
     let editX = 56'i32
@@ -1212,23 +1156,34 @@ proc paintWindow*(app: AppUi, hdc: HDC, w, h: int32) =
     let nCur = min(2, app.cfg.activeCurrencies.len)
     let badgeW = cfloat(app.usageBadgeWidth())
     let badgeX = cfloat(w - 49) - badgeW
-    let padX = 1.0'f32
+    let marginY = 5.0'f32
+    let badgeH = cfloat(BarHeight) - marginY * 2.0'f32
+    let padX = 2.0'f32
     let innerW = max(10.0'f32, badgeW - padX * 2.0'f32)
-    fillRoundRect(g, badgeX, 0.0, badgeW, cfloat(BarHeight), 4.0, ARGB(210, 19, 24, 36))
-    strokeRoundRect(g, badgeX, 0.5, badgeW, cfloat(BarHeight - 1), 4.0, ARGB(100, 52, 66, 98), 1.0)
+    let hoveredBadge = (app.hovered == elUsageBadge)
+    let bgBadge = if hoveredBadge: ARGB(220, 26, 33, 50) else: ARGB(155, 17, 22, 34)
+    let rimBadge = if hoveredBadge: ARGB(175, 148, 163, 184) else: ARGB(75, 58, 72, 102)
+    fillRoundRect(g, badgeX, marginY, badgeW, badgeH, 6.0, bgBadge)
+    strokeRoundRect(g, badgeX, marginY, badgeW, badgeH, 6.0, rimBadge, 1.0)
+
+    let curCol1 = ARGB(205, 150, 164, 188) # Subtly greyed-out thin secondary info
+    let curCol2 = ARGB(185, 138, 152, 176)
+    let tokCol  = ARGB(175, 126, 140, 164)
+
     if nCur == 0:
-      drawTextTight(g, tokTxt, badgeX + padX, 0.0, innerW, cfloat(BarHeight), 30.0,
-        ARGB(255, 205, 222, 248))
+      drawUsageThin(g, tokTxt, badgeX + padX, marginY + 3.0, innerW, badgeH - 6.0, 14.0, curCol1)
     elif nCur == 1:
-      drawCurrencyTight(g, app.cfg, app.cfg.activeCurrencies[0], app.billingSnapshot.usd,
-        badgeX + padX, 0.0, innerW, 27.0, 23.0, ARGB(255, 94, 234, 212))
-      drawTextTight(g, tokTxt, badgeX + padX, 27.0, innerW, 27.0, 22.0, ARGB(255, 205, 220, 245))
+      let rowH = (badgeH - 4.0) * 0.5'f32
+      let c0 = formatCurrencyAmount(app.cfg, app.cfg.activeCurrencies[0], app.billingSnapshot.usd)
+      drawUsageThin(g, c0, badgeX + padX, marginY + 2.0, innerW, rowH, 11.5, curCol1)
+      drawUsageThin(g, tokTxt, badgeX + padX, marginY + 2.0 + rowH, innerW, rowH, 10.5, tokCol)
     else:
-      drawCurrencyTight(g, app.cfg, app.cfg.activeCurrencies[0], app.billingSnapshot.usd,
-        badgeX + padX, 0.0, innerW, 18.0, 17.5, ARGB(255, 94, 234, 212))
-      drawCurrencyTight(g, app.cfg, app.cfg.activeCurrencies[1], app.billingSnapshot.usd,
-        badgeX + padX, 18.0, innerW, 18.0, 17.5, ARGB(255, 167, 139, 250))
-      drawTextTight(g, tokTxt, badgeX + padX, 36.0, innerW, 18.0, 17.0, ARGB(255, 205, 220, 245))
+      let rowH = (badgeH - 4.0) / 3.0'f32
+      let c0 = formatCurrencyAmount(app.cfg, app.cfg.activeCurrencies[0], app.billingSnapshot.usd)
+      let c1 = formatCurrencyAmount(app.cfg, app.cfg.activeCurrencies[1], app.billingSnapshot.usd)
+      drawUsageThin(g, c0, badgeX + padX, marginY + 2.0, innerW, rowH, 10.5, curCol1)
+      drawUsageThin(g, c1, badgeX + padX, marginY + 2.0 + rowH, innerW, rowH, 10.5, curCol2)
+      drawUsageThin(g, tokTxt, badgeX + padX, marginY + 2.0 + rowH * 2.0, innerW, rowH, 10.0, tokCol)
 
   drawMicIcon(g, cfloat(w - 28), 27.0, isLive, micMuted, app.connecting.load() or st == lsConnecting,
     app.hovered == elMic, micLvl, app.animPhase)
@@ -1746,6 +1701,11 @@ proc showContextMenu(app: AppUi) =
 
 proc handleElemClick(app: AppUi, id: UiElemId) =
   case id
+  of elUsageBadge:
+    if app.drawerOpen and app.activeTab == dtSettings:
+      app.toggleDrawer()
+    else:
+      app.openDrawerToTab(dtSettings)
   of elTabActivity:
     app.openDrawerToTab(dtActivity)
   of elTabSettings:

@@ -5,6 +5,9 @@ import winapi, config, gcloud_auth, audio, screen_capture, automation, annotatio
 const
   ActionValueThreshold* = 0.65
   MaxInterruptTailWords* = 6'i32
+  ActionCycleMinMs* = 1000'i64
+  ActionBatchBudgetMs* = 900'i64
+  ActionWaitTimeoutMs* = 2000'i64
 
 type
   LiveState* = enum
@@ -68,6 +71,17 @@ type
     lastDispatchedWords: int
     lastActionValueScore: float64
     utteranceDispatched: bool
+
+    goalLock: Lock
+    currentGoal: string
+    goalActive: bool
+    goalStartedMs: int64
+    completedSteps: seq[string]
+    recentActions: seq[tuple[fnName: string, x, y: float, tag: string, tsMs: int64, winTitle: string]]
+    lastActionCycleMs: int64
+    lastReevalMs: int64
+    reevalCount: int
+    turnHadTools: bool
 
     usageLock: Lock
     accInputTokens: int64
@@ -186,6 +200,7 @@ proc newGeminiLiveClient*(cfg: SpacefallConfig, auth: GCloudAuth, monRect: RECT,
   initLock(result.statusTextLock)
   initLock(result.usageLock)
   initLock(result.utterLock)
+  initLock(result.goalLock)
   result.state.store(int32(lsDisconnected))
   result.running.store(false)
   result.setupReady.store(false)
@@ -249,6 +264,7 @@ proc buildSetupPayload(cfg: SpacefallConfig): JsonNode =
     "NEVER speak internal thinking, planning, meta-commentary, or decision narration aloud — never say phrases like 'no action needed', 'no complex actions needed', 'waiting for the user to finish', 'evaluating the request', or 'I will stay silent'. Keep all internal reasoning completely unspoken. " &
     "You receive live screenshots of the watched monitor. All screen coordinates (x, y) use a normalized 0 to 1000 scale where (0, 0) is top-left and (1000, 1000) is bottom-right of the watched monitor. " &
     "PRECISION CLICKING: Aim directly at the visual center of the target element (for Chrome/browser tabs at the top of a maximized window, click the vertical center of the tab title around y=18..24, avoiding the top edge y<8 and the close 'x' button unless closing a tab). " &
+    "STATE-AWARE STEP PROGRESSION (NO REPEATED CLICKS): Always inspect the latest screenshot and current active window before acting. NEVER repeat clicks or steps that have already been completed toward the user's goal! Once a step has succeeded and the UI has moved past that stage, immediately advance to ONLY the next needed step (spanning at most 900ms per 1-second action cycle), or stop calling tools completely once the goal is achieved. If an action waits/times out after 2 seconds, re-evaluate from the current screen state and reset remaining steps from where the UI is now. " &
     "SILENT EARLY INCREMENTAL ACTION: While the user is STILL talking, NEVER speak — stay completely silent — and ONLY execute a safe desktop tool call or visual screen annotation if the user's partial words already express a high-value, concrete action (e.g., opening an app, clicking a specific UI element, highlighting a target). If no meaningful action is requested (e.g., greetings, questions like 'what do I call you, can I call you Space?'), do NOT call any tools and simply wait to answer naturally once the user finishes talking or pauses at a comma/longer pause. " &
     "Incremental ~1-second updates carry the FULL cumulative transcript from word 1 so you always retain complete context; if later words refine or reverse direction ('actually...', 'wait, instead...', 'no, open...'), silently pivot tool calls to match the updated instruction. " &
     "DESKTOP ANNOTATIONS (SKYDIVE STYLE): Draw glowing visual annotations directly on the user's desktop using annotate_box, annotate_arrow, annotate_text, annotate_circle, and clear_annotations to highlight buttons, point out code/UI elements, or write floating notes on screen. " &
@@ -508,6 +524,103 @@ proc queuePrompt*(c: GeminiLiveClient, text: string) =
   withLock(c.statusTextLock):
     c.pendingPrompt = text.strip()
 
+proc extractUserGoal*(rawText: string): string =
+  ## Distills a clean, concise user goal from spoken/typed input for display in the HUD placeholder
+  ## and goal-state tracking.
+  var s = rawText.strip().replace("\r", " ").replace("\n", " ")
+  while s.contains("  "):
+    s = s.replace("  ", " ")
+  if s.len == 0:
+    return ""
+  const Prefixes = [
+    "hey spacefall,", "hey spacefall", "hi spacefall,", "hi spacefall",
+    "hello spacefall,", "hello spacefall", "spacefall,", "spacefall",
+    "hey space,", "hey space", "okay space,", "ok space,",
+    "can you please ", "could you please ", "would you please ",
+    "please ", "can you ", "could you ", "would you ",
+    "i want you to ", "i need you to ", "help me ", "go ahead and "
+  ]
+  var changed = true
+  while changed:
+    changed = false
+    let low = s.toLowerAscii()
+    for p in Prefixes:
+      if low.startsWith(p):
+        s = s[p.len .. ^1].strip(chars = {' ', ',', '.', ':'})
+        changed = true
+        break
+  if s.len == 0:
+    return ""
+  s[0] = s[0].toUpperAscii()
+  if s.len > 62:
+    s = s[0 ..< 59].strip() & "..."
+  return s
+
+proc setUserGoal*(c: GeminiLiveClient, rawText: string, resetSteps = false) =
+  let g = extractUserGoal(rawText)
+  if g.len == 0: return
+  let now = nowMs()
+  withLock(c.goalLock):
+    let isDifferent = (c.currentGoal.toLowerAscii() != g.toLowerAscii())
+    c.currentGoal = g
+    c.goalActive = true
+    if resetSteps or (isDifferent and (now - c.goalStartedMs) > 4000'i64):
+      c.goalStartedMs = now
+      c.completedSteps.setLen(0)
+      c.recentActions.setLen(0)
+      c.reevalCount = 0
+
+proc getCurrentGoal*(c: GeminiLiveClient): string =
+  withLock(c.goalLock):
+    result = c.currentGoal
+
+proc clearCurrentGoal*(c: GeminiLiveClient) =
+  withLock(c.goalLock):
+    c.currentGoal = ""
+    c.goalActive = false
+    c.completedSteps.setLen(0)
+    c.recentActions.setLen(0)
+    c.reevalCount = 0
+
+proc checkAndRecordAction*(c: GeminiLiveClient, fnName: string, fnArgs: JsonNode, curWinTitle: string): tuple[isDuplicate: bool, priorSteps: seq[string]] =
+  ## Checks whether this action was already executed for the current goal (using continuous
+  ## distance tolerance <= 22 normalized units for clicks so bucket edges never leak duplicates).
+  let now = nowMs()
+  let isClick = fnName == "click"
+  let isOpen = fnName == "open_app"
+  let cx = if isClick: fnArgs{"x"}.getFloat(500.0) else: 0.0
+  let cy = if isClick: fnArgs{"y"}.getFloat(500.0) else: 0.0
+  let tag =
+    if isClick:
+      fnArgs{"button"}.getStr("left").toLowerAscii() & ":" & (if fnArgs{"double_click"}.getBool(false): "2" else: "1")
+    elif isOpen:
+      fnArgs{"target"}.getStr("").strip().toLowerAscii()
+    else: ""
+
+  withLock(c.goalLock):
+    result.priorSteps = c.completedSteps
+    if isClick or isOpen:
+      for rec in c.recentActions:
+        if rec.fnName == fnName and rec.tag == tag:
+          let posMatch = (not isClick) or (abs(rec.x - cx) <= 22.0 and abs(rec.y - cy) <= 22.0)
+          if posMatch:
+            # Block duplicate if same action ran recently (<2.5s) OR window already changed past that stage
+            if (now - rec.tsMs) < 2500'i64 or (rec.winTitle.len > 0 and curWinTitle.len > 0 and rec.winTitle != curWinTitle):
+              return (true, c.completedSteps)
+      c.recentActions.add((fnName: fnName, x: cx, y: cy, tag: tag, tsMs: now, winTitle: curWinTitle))
+      if c.recentActions.len > 16:
+        c.recentActions.delete(0)
+  return (false, result.priorSteps)
+
+proc recordCompletedStep(c: GeminiLiveClient, summary, curWinTitle: string) =
+  let entry = if curWinTitle.len > 0: summary & " [win: " & curWinTitle & "]" else: summary
+  withLock(c.goalLock):
+    c.completedSteps.add(entry)
+    if c.completedSteps.len > 12:
+      c.completedSteps.delete(0)
+    c.lastActionCycleMs = nowMs()
+    c.reevalCount = 0
+
 proc sendTextPrompt*(c: GeminiLiveClient, text: string): bool =
   let clean = text.strip()
   if clean.len == 0:
@@ -516,6 +629,7 @@ proc sendTextPrompt*(c: GeminiLiveClient, text: string): bool =
     c.emitLog(lkError, "Not connected yet — click Connect first.")
     return false
   c.touchActivity()
+  c.setUserGoal(clean, resetSteps = true)
   c.silentActionTurn.store(false)
   c.interruptTailActive.store(false)
   c.interruptTailDone.store(false)
@@ -660,6 +774,7 @@ proc computeActionValueScore*(fullText, latestChunk: string, alreadyDispatched: 
 proc dispatchIncrementalUtterance(c: GeminiLiveClient, fullText: string, wordCount: int, isFirst, isPivot: bool, score: float64) =
   if not c.running.load() or not c.setupReady.load() or fullText.len == 0:
     return
+  c.setUserGoal(fullText, resetSteps = isPivot)
   if c.visionOn.load():
     c.sendScreenFrame()
   if isPivot:
@@ -667,6 +782,15 @@ proc dispatchIncrementalUtterance(c: GeminiLiveClient, fullText: string, wordCou
   c.touchActivity()
   c.silentActionTurn.store(true) # Strictly suppress ALL spoken audio/thought output for this early-action turn!
   c.turnInFlight.store(true)
+
+  var doneSteps: seq[string]
+  withLock(c.goalLock):
+    doneSteps = c.completedSteps
+  let curWin = getActiveWindowInfo(c.autoState.getTargetMonitor()){"title"}.getStr("")
+  let stateCtx =
+    (if doneSteps.len > 0: " ALREADY COMPLETED (DO NOT REPEAT): [" & doneSteps.join("; ") & "]." else: "") &
+    (if curWin.len > 0: " Current active window: \"" & curWin & "\"." else: "")
+
   let tag =
     if isPivot:
       "[Silent early tool PIVOT @ " & $wordCount & " words, value=" & formatFloat(score, ffDecimal, 2) & "]"
@@ -674,8 +798,8 @@ proc dispatchIncrementalUtterance(c: GeminiLiveClient, fullText: string, wordCou
       "[Silent early tool CHECK @ " & $wordCount & " words, value=" & formatFloat(score, ffDecimal, 2) & "]"
     else:
       "[Silent early tool +1s update @ " & $wordCount & " words, value=" & formatFloat(score, ffDecimal, 2) & "]"
-  let prompt = tag & " Cumulative user speech from word 1: \"" & fullText & "\" — " &
-    "User is still speaking. Tool calls ONLY if valuable right now. Produce ZERO spoken commentary and NEVER narrate thoughts or say no action is needed."
+  let prompt = tag & " User goal from word 1: \"" & fullText & "\"." & stateCtx &
+    " User is still speaking. Inspect the current screenshot: ONLY execute the NEXT needed step(s) (max 900ms batch) if not already done; NEVER repeat completed clicks from start. Produce ZERO spoken commentary."
   let msg = %*{
     "clientContent": {
       "turns": [
@@ -719,6 +843,8 @@ proc onInputTranscriptChunk(c: GeminiLiveClient, chunk: string) =
     c.lastWordMs = now
     wc = countWords(c.curUtterance)
     fullSnap = c.curUtterance
+    if wc >= 2:
+      c.setUserGoal(fullSnap, resetSteps = false)
 
     if c.earlyActionOn.load() and wc >= 2:
       let (valScore, pivotHit, _) = computeActionValueScore(fullSnap, clean, c.utteranceDispatched)
@@ -782,6 +908,51 @@ proc maybeDispatchScheduledIncremental(c: GeminiLiveClient) =
   if shouldDispatch:
     c.dispatchIncrementalUtterance(fullSnap, wc, isFirst = false, isPivot = false, score = scoreSnap)
 
+proc maybeReevaluateStalledGoal*(c: GeminiLiveClient) =
+  ## If an active goal has waited/stalled > 2s (ActionWaitTimeoutMs) without completing,
+  ## capture fresh screen state, reset the stalled step plan from the CURRENT state,
+  ## and prompt Gemini to take the next steps toward the user's goal.
+  if not c.running.load() or not c.setupReady.load() or c.isUserTalking():
+    return
+  let now = nowMs()
+  var shouldReeval = false
+  var goalSnap = ""
+  var priorSteps: seq[string]
+  withLock(c.goalLock):
+    if c.goalActive and c.currentGoal.len > 0 and c.completedSteps.len > 0 and
+       c.turnInFlight.load() and c.reevalCount < 2 and
+       (now - c.lastActionCycleMs) >= ActionWaitTimeoutMs and
+       (now - c.lastReevalMs) >= ActionWaitTimeoutMs:
+      shouldReeval = true
+      goalSnap = c.currentGoal
+      priorSteps = c.completedSteps
+      c.lastReevalMs = now
+      inc c.reevalCount
+      # Reset step dedup history from the current state so fresh recovery steps can run
+      c.recentActions.setLen(0)
+
+  if shouldReeval:
+    if c.visionOn.load():
+      c.sendScreenFrame()
+    let curWin = getActiveWindowInfo(c.autoState.getTargetMonitor()){"title"}.getStr("")
+    let prompt = "[2s Timeout State Re-evaluation] User goal: \"" & goalSnap & "\". " &
+      "Current active window: \"" & curWin & "\". Prior actions: [" & priorSteps.join("; ") & "]. " &
+      "Inspect the fresh screenshot now: if the goal is already complete, do NOT call any tools; " &
+      "otherwise reset remaining steps from the CURRENT state and run only the next step(s) (max 900ms)."
+    c.touchActivity()
+    let msg = %*{
+      "clientContent": {
+        "turns": [
+          {
+            "role": "user",
+            "parts": [{"text": prompt}]
+          }
+        ],
+        "turnComplete": true
+      }
+    }
+    discard c.sendJson(msg)
+
 proc sendIdleCommentaryNudge*(c: GeminiLiveClient) =
   ## Nudges Gemini Live to speak about what it sees on the watched screen while idle.
   if not c.running.load() or not c.setupReady.load() or not c.visionOn.load():
@@ -813,6 +984,7 @@ proc emergencyStop*(c: GeminiLiveClient) =
   c.autoState.emergencyStopped.store(true)
   c.autoState.enabled.store(false)
   c.audioOut.flush()
+  c.clearCurrentGoal()
   if c.annotMgr != nil:
     c.annotMgr.clearAll()
   if c.running.load():
@@ -877,6 +1049,10 @@ proc handleServerMessage(c: GeminiLiveClient, rawJson: string) =
       c.interruptTailDone.store(false)
       c.interruptTailWords.store(0)
       c.interruptTailSpeedMilli.store(1000)
+      withLock(c.goalLock):
+        if not c.turnHadTools:
+          c.goalActive = false
+        c.turnHadTools = false
       turnDone = true
     if sc.hasKey("usageMetadata"):
       c.recordUsageMetadata(sc["usageMetadata"], turnDone)
@@ -938,11 +1114,35 @@ proc handleServerMessage(c: GeminiLiveClient, rawJson: string) =
   if node.hasKey("toolCall") and node["toolCall"].hasKey("functionCalls"):
     c.touchActivity()
     c.turnInFlight.store(true)
+    withLock(c.goalLock):
+      c.turnHadTools = true
     let dbgOn = c.debugMode.load()
     if dbgOn:
       c.setState(lsActing, "Executing desktop action...")
+
+    # Enforce 1-second minimum spacing between desktop action cycles
+    var hasDesktopAction = false
+    for fc in node["toolCall"]["functionCalls"]:
+      let fn = fc{"name"}.getStr("")
+      if fn notin ["get_active_window", "take_screenshot", "clear_annotations", "annotate_box", "annotate_arrow", "annotate_text", "annotate_circle"]:
+        hasDesktopAction = true
+        break
+    if hasDesktopAction:
+      var prevCycleMs: int64 = 0
+      withLock(c.goalLock):
+        prevCycleMs = c.lastActionCycleMs
+      let sincePrev = nowMs() - prevCycleMs
+      if prevCycleMs > 0 and sincePrev < ActionCycleMinMs:
+        var rem = int(ActionCycleMinMs - sincePrev)
+        while rem > 0 and c.running.load() and not c.autoState.emergencyStopped.load():
+          let step = min(40, rem)
+          Sleep(DWORD(step))
+          rem -= step
+
+    let batchStartMs = nowMs()
     var responses = newJArray()
     var wantFrame = false
+    var executedInBatch = 0
     for fc in node["toolCall"]["functionCalls"]:
       let callId = fc{"id"}.getStr("")
       let fnName = fc{"name"}.getStr("")
@@ -951,61 +1151,106 @@ proc handleServerMessage(c: GeminiLiveClient, rawJson: string) =
       var respObj: JsonNode
       var needFrame = false
 
-      case fnName
-      of "annotate_box":
-        let x = fnArgs{"x"}.getFloat(200.0)
-        let y = fnArgs{"y"}.getFloat(200.0)
-        let bw = fnArgs{"width"}.getFloat(180.0)
-        let bh = fnArgs{"height"}.getFloat(120.0)
-        let lbl = fnArgs{"label"}.getStr("")
-        let col = fnArgs{"color"}.getStr("teal")
-        let dur = fnArgs{"duration_ms"}.getInt(6000)
-        if c.annotMgr != nil:
-          c.annotMgr.addBox(x, y, bw, bh, lbl, col, dur)
-        summary = "annotate_box(" & $int(x) & "," & $int(y) & (if lbl.len > 0: " \"" & lbl & "\"" else: "") & ")"
-        respObj = %*{"ok": true}
-      of "annotate_arrow":
-        let x1 = fnArgs{"from_x"}.getFloat(300.0)
-        let y1 = fnArgs{"from_y"}.getFloat(300.0)
-        let x2 = fnArgs{"to_x"}.getFloat(500.0)
-        let y2 = fnArgs{"to_y"}.getFloat(400.0)
-        let lbl = fnArgs{"label"}.getStr("")
-        let col = fnArgs{"color"}.getStr("cyan")
-        let dur = fnArgs{"duration_ms"}.getInt(6000)
-        if c.annotMgr != nil:
-          c.annotMgr.addArrow(x1, y1, x2, y2, lbl, col, dur)
-        summary = "annotate_arrow(" & $int(x1) & "," & $int(y1) & " -> " & $int(x2) & "," & $int(y2) & ")"
-        respObj = %*{"ok": true}
-      of "annotate_text":
-        let x = fnArgs{"x"}.getFloat(500.0)
-        let y = fnArgs{"y"}.getFloat(120.0)
-        let txt = fnArgs{"text"}.getStr("")
-        let col = fnArgs{"color"}.getStr("violet")
-        let dur = fnArgs{"duration_ms"}.getInt(6000)
-        if c.annotMgr != nil and txt.len > 0:
-          c.annotMgr.addText(x, y, txt, col, dur)
-        summary = "annotate_text(\"" & txt & "\")"
-        respObj = %*{"ok": true}
-      of "annotate_circle":
-        let x = fnArgs{"x"}.getFloat(500.0)
-        let y = fnArgs{"y"}.getFloat(500.0)
-        let rad = fnArgs{"radius"}.getFloat(45.0)
-        let lbl = fnArgs{"label"}.getStr("")
-        let col = fnArgs{"color"}.getStr("amber")
-        let dur = fnArgs{"duration_ms"}.getInt(6000)
-        if c.annotMgr != nil:
-          c.annotMgr.addCircle(x, y, rad, lbl, col, dur)
-        summary = "annotate_circle(" & $int(x) & "," & $int(y) & ")"
-        respObj = %*{"ok": true}
-      of "clear_annotations":
-        if c.annotMgr != nil:
-          c.annotMgr.clearAll()
-        summary = "clear_annotations()"
-        respObj = %*{"ok": true}
+      let isMutating = fnName in ["click", "drag", "type_text", "press_key", "scroll", "open_app"]
+      let curWinBefore = getActiveWindowInfo(c.autoState.getTargetMonitor()){"title"}.getStr("")
+
+      # Enforce 900ms batch budget: multi-click/keystroke sequence spans up to 900ms before pausing for next 1s state check
+      if isMutating and executedInBatch > 0 and (nowMs() - batchStartMs) >= ActionBatchBudgetMs:
+        summary = fnName & " (deferred: 900ms batch budget)"
+        respObj = %*{
+          "ok": false,
+          "deferred": true,
+          "current_window": curWinBefore,
+          "reason": "900ms action cycle budget reached; inspect fresh screenshot on next 1s cycle before continuing."
+        }
+        wantFrame = true
       else:
-        if fnName == "click" and dbgOn and c.annotMgr != nil:
-          c.annotMgr.addCircle(fnArgs{"x"}.getFloat(500.0), fnArgs{"y"}.getFloat(500.0), 22.0, "", "teal", 1200)
-        (summary, respObj, needFrame) = executeToolCall(c.autoState, fnName, fnArgs)
+        case fnName
+        of "annotate_box":
+          let x = fnArgs{"x"}.getFloat(200.0)
+          let y = fnArgs{"y"}.getFloat(200.0)
+          let bw = fnArgs{"width"}.getFloat(180.0)
+          let bh = fnArgs{"height"}.getFloat(120.0)
+          let lbl = fnArgs{"label"}.getStr("")
+          let col = fnArgs{"color"}.getStr("teal")
+          let dur = fnArgs{"duration_ms"}.getInt(6000)
+          if c.annotMgr != nil:
+            c.annotMgr.addBox(x, y, bw, bh, lbl, col, dur)
+          summary = "annotate_box(" & $int(x) & "," & $int(y) & (if lbl.len > 0: " \"" & lbl & "\"" else: "") & ")"
+          respObj = %*{"ok": true}
+        of "annotate_arrow":
+          let x1 = fnArgs{"from_x"}.getFloat(300.0)
+          let y1 = fnArgs{"from_y"}.getFloat(300.0)
+          let x2 = fnArgs{"to_x"}.getFloat(500.0)
+          let y2 = fnArgs{"to_y"}.getFloat(400.0)
+          let lbl = fnArgs{"label"}.getStr("")
+          let col = fnArgs{"color"}.getStr("cyan")
+          let dur = fnArgs{"duration_ms"}.getInt(6000)
+          if c.annotMgr != nil:
+            c.annotMgr.addArrow(x1, y1, x2, y2, lbl, col, dur)
+          summary = "annotate_arrow(" & $int(x1) & "," & $int(y1) & " -> " & $int(x2) & "," & $int(y2) & ")"
+          respObj = %*{"ok": true}
+        of "annotate_text":
+          let x = fnArgs{"x"}.getFloat(500.0)
+          let y = fnArgs{"y"}.getFloat(120.0)
+          let txt = fnArgs{"text"}.getStr("")
+          let col = fnArgs{"color"}.getStr("violet")
+          let dur = fnArgs{"duration_ms"}.getInt(6000)
+          if c.annotMgr != nil and txt.len > 0:
+            c.annotMgr.addText(x, y, txt, col, dur)
+          summary = "annotate_text(\"" & txt & "\")"
+          respObj = %*{"ok": true}
+        of "annotate_circle":
+          let x = fnArgs{"x"}.getFloat(500.0)
+          let y = fnArgs{"y"}.getFloat(500.0)
+          let rad = fnArgs{"radius"}.getFloat(45.0)
+          let lbl = fnArgs{"label"}.getStr("")
+          let col = fnArgs{"color"}.getStr("amber")
+          let dur = fnArgs{"duration_ms"}.getInt(6000)
+          if c.annotMgr != nil:
+            c.annotMgr.addCircle(x, y, rad, lbl, col, dur)
+          summary = "annotate_circle(" & $int(x) & "," & $int(y) & ")"
+          respObj = %*{"ok": true}
+        of "clear_annotations":
+          if c.annotMgr != nil:
+            c.annotMgr.clearAll()
+          summary = "clear_annotations()"
+          respObj = %*{"ok": true}
+        of "wait_ms":
+          # Enforce 2s wait timeout; if wait hits 2s timeout, signal state re-evaluation
+          let reqMs = fnArgs{"ms"}.getInt(500)
+          let clampedMs = clamp(reqMs, 50, int(ActionWaitTimeoutMs))
+          let clampedArgs = %*{"ms": clampedMs}
+          (summary, respObj, needFrame) = executeToolCall(c.autoState, "wait_ms", clampedArgs)
+          let curWinAfter = getActiveWindowInfo(c.autoState.getTargetMonitor()){"title"}.getStr("")
+          respObj["current_window"] = %curWinAfter
+          if reqMs >= int(ActionWaitTimeoutMs):
+            respObj["timed_out_2s"] = %true
+            respObj["note"] = %"2s wait timeout reached; re-evaluate current screen state and reset remaining steps from here."
+            withLock(c.goalLock):
+              c.recentActions.setLen(0)
+        else:
+          # Prevent repeating clicks/launches from start once already executed or moved past stage
+          let (isDup, priorSteps) = c.checkAndRecordAction(fnName, fnArgs, curWinBefore)
+          if isDup:
+            summary = fnName & " (skipped duplicate)"
+            respObj = %*{
+              "ok": true,
+              "skipped_duplicate": true,
+              "current_window": curWinBefore,
+              "completed_steps": priorSteps,
+              "note": "Already executed toward current goal; do NOT repeat from start. Check fresh screenshot and advance to next step or stop if goal is achieved."
+            }
+            needFrame = true
+          else:
+            if fnName == "click" and dbgOn and c.annotMgr != nil:
+              c.annotMgr.addCircle(fnArgs{"x"}.getFloat(500.0), fnArgs{"y"}.getFloat(500.0), 22.0, "", "teal", 1200)
+            (summary, respObj, needFrame) = executeToolCall(c.autoState, fnName, fnArgs)
+            inc executedInBatch
+            let curWinAfter = getActiveWindowInfo(c.autoState.getTargetMonitor()){"title"}.getStr("")
+            respObj["current_window"] = %curWinAfter
+            if isMutating:
+              c.recordCompletedStep(summary, curWinAfter)
 
       # Only emit tool progress (take_screenshot, click, etc.) when Debug Mode is enabled!
       if dbgOn:
@@ -1116,6 +1361,7 @@ proc visionThreadProc(c: GeminiLiveClient) {.thread.} =
     var slept: int32 = 0
     while slept < intervalMs and c.running.load():
       c.maybeDispatchScheduledIncremental()
+      c.maybeReevaluateStalledGoal()
       let curTarget = max(16'i32, c.frameIntervalMs.load())
       if slept >= curTarget:
         break

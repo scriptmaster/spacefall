@@ -11,7 +11,7 @@
 ## assert every coordinate stays strictly outside the primary monitor.
 
 import std/[os, osproc, strutils, math, json, times, locks]
-import winapi, config, screen_capture, automation, annotations, audio, gemini_live, ui
+import winapi, config, gcloud_auth, screen_capture, automation, annotations, audio, gemini_live, ui
 
 const
   WM_RBUTTONDOWN = 0x0204'u32
@@ -86,43 +86,90 @@ proc testValueScoringAndAudio() =
   echo "  PASS: Action value scoring & WSOLA 2x speed-ramp (" & formatFloat(ratio, ffDecimal, 2) & "x) verified."
 
 proc testDebugModeAndPlaceholder() =
-  echo "[TEST] Debug mode default, ROI rectangle state, and user-only HUD placeholder..."
+  echo "[TEST] Debug mode, ROI rectangle, user Goal placeholder, state-aware dedup & separate monitor/pos INI..."
   # 1. Default config must have Debug Mode OFF and HUD collapsed
   let defCfg = defaultConfig()
   doAssert not defCfg.debugMode, "Debug mode must be OFF by default"
   doAssert not defCfg.drawerOpen, "HUD drawer must be collapsed by default"
 
-  # 2. When Debug Mode is OFF, NEVER show take_screenshot / click / Acting in placeholder
-  let pUser = formatHudPlaceholder("AUOED8F", lsActing, debugMode = false,
+  # 2. Goal extraction strips conversational prefixes cleanly
+  let g1 = extractUserGoal("hey spacefall, can you please click the second chrome tab")
+  doAssert g1 == "Click the second chrome tab", "Unexpected extracted goal: " & g1
+  let g2 = extractUserGoal("please open notepad and type hello world")
+  doAssert g2 == "Open notepad and type hello world", "Unexpected extracted goal: " & g2
+
+  # 3. When Debug Mode is OFF, placeholder shows User Goal (NEVER take_screenshot, click, Acting, or Monitor/Mic clutter)
+  let pGoal = formatHudPlaceholder("AUOED8F", lsActing, debugMode = false,
     connecting = false, disconnecting = false, micMuted = false,
     statusText = "Executing desktop action...", monitorNotice = "",
-    userText = "click the second chrome tab", toolCue = "Action: take_screenshot", errCue = "")
-  doAssert pUser == "click the second chrome tab", "Expected user speech in placeholder, got: " & pUser
-  doAssert not pUser.toLowerAscii().contains("screenshot") and not pUser.toLowerAscii().contains("acting")
+    goalText = g1, toolCue = "Action: take_screenshot", errCue = "")
+  doAssert pGoal == "Goal: Click the second chrome tab", "Expected Goal placeholder, got: " & pGoal
+  doAssert not pGoal.toLowerAscii().contains("screenshot") and not pGoal.toLowerAscii().contains("acting")
 
   let pIdle = formatHudPlaceholder("AUOED8F", lsActing, debugMode = false,
     connecting = false, disconnecting = false, micMuted = false,
     statusText = "Executing desktop action...", monitorNotice = "",
-    userText = "", toolCue = "Action: click(210,20,left)", errCue = "")
-  doAssert pIdle.startsWith("Listening [AUOED8F]"), "Expected clean Listening cue when debug OFF, got: " & pIdle
-  doAssert not pIdle.toLowerAscii().contains("click") and not pIdle.toLowerAscii().contains("screenshot")
+    goalText = "", toolCue = "Action: click(210,20,left)", errCue = "")
+  doAssert pIdle == "Listening — speak or type a goal...", "Expected clean Listening cue when debug OFF, got: " & pIdle
+  doAssert not pIdle.toLowerAscii().contains("click") and not pIdle.toLowerAscii().contains("screenshot") and
+           not pIdle.contains("AUOED8F")
 
-  # 3. When Debug Mode is ON, tool progress (take_screenshot / click) IS shown
+  let pAsk = formatHudPlaceholder("LEN67DD", lsDisconnected, debugMode = false,
+    connecting = false, disconnecting = false, micMuted = false,
+    statusText = "", monitorNotice = "", goalText = "", toolCue = "", errCue = "")
+  doAssert pAsk == "Ask Spacefall...", "Expected clean 'Ask Spacefall...', got: " & pAsk
+
+  # 4. When Debug Mode is ON, tool progress (take_screenshot / click) IS shown
   let pDbg = formatHudPlaceholder("AUOED8F", lsActing, debugMode = true,
     connecting = false, disconnecting = false, micMuted = false,
     statusText = "Executing desktop action...", monitorNotice = "",
-    userText = "click the second chrome tab", toolCue = "Action: take_screenshot", errCue = "")
+    goalText = g1, toolCue = "Action: take_screenshot", errCue = "")
   doAssert pDbg == "Action: take_screenshot", "Expected tool cue when debug ON, got: " & pDbg
 
-  # 4. Rectangular ROI state toggles cleanly on AnnotationManager
+  # 5. State-aware duplicate click blocking & pacing constants (1s cycle / 900ms batch / 2s timeout)
+  doAssert ActionCycleMinMs == 1000'i64 and ActionBatchBudgetMs == 900'i64 and ActionWaitTimeoutMs == 2000'i64
   let monRect = RECT(left: 1920, top: 0, right: 3840, bottom: 1080)
+  var auth: GCloudAuth
+  let cli = newGeminiLiveClient(defCfg, auth, monRect, nil, nil)
+  cli.setUserGoal("click the second chrome tab", resetSteps = true)
+  doAssert cli.getCurrentGoal() == "Click the second chrome tab"
+  let firstChk = cli.checkAndRecordAction("click", %*{"x": 230.0, "y": 20.0, "button": "left"}, "Tab One")
+  doAssert not firstChk.isDuplicate, "First click must not be flagged duplicate"
+  let repeatChk = cli.checkAndRecordAction("click", %*{"x": 232.0, "y": 21.0, "button": "left"}, "Tab Two")
+  doAssert repeatChk.isDuplicate, "Repeated click after progressing past Tab One must be blocked!"
+  let nextStepChk = cli.checkAndRecordAction("click", %*{"x": 520.0, "y": 420.0, "button": "left"}, "Tab Two")
+  doAssert not nextStepChk.isDuplicate, "Distinct next step toward goal must be allowed"
+  cli.setUserGoal("open calculator", resetSteps = true)
+  let newGoalChk = cli.checkAndRecordAction("click", %*{"x": 230.0, "y": 20.0, "button": "left"}, "Desktop")
+  doAssert not newGoalChk.isDuplicate, "New goal must reset duplicate step history"
+
+  # 6. Rectangular ROI state toggles cleanly on AnnotationManager
   let mgr = AnnotationManager(monRect: monRect)
   initLock(mgr.lock)
   mgr.showCaptureRoi(monRect, "DEBUG ROI: 1920x1080 -> 1280x720 JPEG", 3000)
   doAssert mgr.debugRoiActive and mgr.debugRoiRect.left == 1920 and mgr.debugRoiRect.width == 1920 and mgr.debugRoiRect.height == 1080
   mgr.clearCaptureRoi()
   doAssert not mgr.debugRoiActive
-  echo "  PASS: Debug mode ROI rectangle & user-only placeholder filtering verified (8 assertions)."
+
+  # 7. HUD position and monitored/watched monitor are saved & restored independently
+  let tmpIni = getTempDir() / ("sf_sep_mon_" & $int(epochTime()) & ".ini")
+  defer:
+    try: removeFile(tmpIni)
+    except CatchableError: discard
+  var cSep = defaultConfig()
+  cSep.hudX = 140
+  cSep.hudY = 85
+  cSep.watchMonitor = "secondary"
+  cSep.watchMonitorName = "AUOED8F"
+  saveConfig(cSep, tmpIni)
+  putEnv("SPACEFALL_INI", tmpIni)
+  let loaded = loadConfig()
+  delEnv("SPACEFALL_INI")
+  doAssert loaded.hudX == 140 and loaded.hudY == 85, "HUD position did not persist independently"
+  doAssert loaded.watchMonitor == "secondary" and loaded.watchMonitorName == "AUOED8F",
+    "Watched monitor did not persist independently of HUD position"
+
+  echo "  PASS: Debug mode ROI, Goal placeholder, duplicate-click blocking & independent HUD/monitor INI verified."
 
 # ---- Suite B: Live Monitor 2 Win32 Click Grid & Real Chrome Tab Regression Tests ----
 
@@ -446,6 +493,82 @@ proc runLiveChromeTabClickTest(mon2: MonitorInfo) =
 
   echo "  PASS: All 5 sequential Chrome tab switches (1 -> 2 -> 3 -> 2 -> 1) succeeded accurately on Monitor 2!"
 
+proc FindWindowW(lpClassName, lpWindowName: PCWSTR): HWND {.dynlib: "user32.dll", importc.}
+
+proc runLiveHudTokensClickTest(mon2: MonitorInfo) =
+  let exePath = getCurrentDir() / "spacefall.exe"
+  if not fileExists(exePath):
+    echo "[SKIP] spacefall.exe not found; skipping live HUD token-click test."
+    return
+  echo "[TEST-LIVE] HUD collapsed-by-default & click tokens badge -> opens Settings panel on ", mon2.displayName, "..."
+
+  let tmpIni = getTempDir() / ("sf_hud_tok_" & $int(epochTime()) & ".ini")
+  defer:
+    try: removeFile(tmpIni)
+    except CatchableError: discard
+
+  var cfg = defaultConfig()
+  cfg.backend = "vertex"
+  cfg.project = "my-gcp-project"
+  cfg.billingAccountId = "012345-ABCDEF-678901"
+  cfg.billingAccountName = "Primary Billing"
+  cfg.watchMonitor = "secondary"
+  cfg.watchMonitorName = mon2.hardwareId
+  cfg.showUsageBesideMic = true
+  cfg.activeCurrencies = @["INR", "USD"]
+  cfg.drawerOpen = true # Even if INI has drawer_open=true, HUD MUST start collapsed (54px)!
+  cfg.hudX = mon2.bounds.left + 640
+  cfg.hudY = mon2.bounds.top + 90
+  saveConfig(cfg, tmpIni)
+
+  assertOnMonitor2(mon2, cfg.hudX, cfg.hudY)
+
+  # Ensure no conflicting Spacefall instance is open during the isolated HUD test
+  putEnv("SPACEFALL_INI", tmpIni)
+  let p = startProcess(exePath, workingDir = getCurrentDir(), options = {poDaemon})
+  delEnv("SPACEFALL_INI")
+
+  let clsW = toWide("SpacefallChromelessHUD")
+  var hudHwnd: HWND = nil
+  for i in 0 ..< 80:
+    let h = FindWindowW(addr clsW[0], nil)
+    if h != nil and IsWindowVisible(h) != 0:
+      hudHwnd = h
+      break
+    Sleep(50)
+
+  defer:
+    if hudHwnd != nil:
+      discard PostMessageW(hudHwnd, WM_CLOSE, 0, 0)
+      Sleep(400)
+    try: p.terminate()
+    except CatchableError: discard
+    try: p.close()
+    except CatchableError: discard
+
+  doAssert hudHwnd != nil, "Spacefall HUD did not appear on Monitor 2"
+  Sleep(400)
+
+  var rc: RECT
+  discard GetWindowRect(hudHwnd, addr rc)
+  doAssert rc.height == BarHeight, "HUD must start collapsed (" & $BarHeight & "px), got " & $rc.height & "px"
+  assertOnMonitor2(mon2, rc.left + 10, rc.top + 10)
+
+  # Click directly on the thin greyed-out tokens/currencies badge beside the mic (client x=486, y=27)
+  let tokScreenX = rc.left + 486
+  let tokScreenY = rc.top + 27
+  assertOnMonitor2(mon2, tokScreenX, tokScreenY)
+  let lp = cast[LPARAM](((27'i64 and 0xFFFF'i64) shl 16) or (486'i64 and 0xFFFF'i64))
+  discard PostMessageW(hudHwnd, WM_LBUTTONDOWN, 1, lp)
+  Sleep(30)
+  discard PostMessageW(hudHwnd, WM_LBUTTONUP, 0, lp)
+  Sleep(450)
+
+  discard GetWindowRect(hudHwnd, addr rc)
+  doAssert rc.height == BarHeight + DrawerHeight,
+    "Clicking tokens badge must open Settings drawer (" & $(BarHeight + DrawerHeight) & "px), got " & $rc.height & "px"
+  echo "  PASS: HUD started collapsed (54px) and clicking tokens badge expanded Settings drawer (446px) on AU monitor!"
+
 when isMainModule:
   enablePerMonitorDpiAwareness()
   testVirtualDesktopMath()
@@ -467,6 +590,7 @@ when isMainModule:
       "Secondary monitor appears to be LEN; aborting to protect Valorant!"
     runLiveWin32ClickGridTest(mon2)
     runLiveChromeTabClickTest(mon2)
+    runLiveHudTokensClickTest(mon2)
     echo "ALL_LIVE_MONITOR2_REGRESSION_TESTS_PASSED"
   else:
     echo "ALL_OFFLINE_REGRESSION_TESTS_PASSED (pass --live-mon2 to also run live Monitor 2 Chrome & Win32 click tests)"
