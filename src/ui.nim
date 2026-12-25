@@ -1,0 +1,1294 @@
+## Minimal single-bar chromeless Spacefall HUD (Icon + Textbox + Mic) on the second monitor.
+## 100% pure Nim + Native Windows API (user32, gdi32, gdiplus, dwmapi).
+import std/[locks, math, strutils, atomics, times]
+import winapi, config, gcloud_auth, screen_capture, audio, gemini_live, settings_dialog
+
+const
+  WindowClassName = "SpacefallChromelessHUD"
+  OverlayClassName = "SpacefallMonitorBorderOverlay"
+  BarWidth* = 560'i32
+  BarHeight* = 54'i32
+  DrawerHeight* = 180'i32
+  TimerAnimId = 1'u64
+  TimerOverlayId = 2'u64
+  TimerBillingId = 3'u64
+  OverlayDurationMs = 3000'i64
+  HotkeyStopId = 101'i32
+  HotkeyMicId = 102'i32
+  HotkeyMonId = 103'i32
+  EditInputId = 201'i32
+  WM_APP_UPDATE* = WM_USER + 10
+  WM_APP_ONBOARD* = WM_USER + 11
+
+  # Context menu command IDs
+  MenuConnect = 1001'u64
+  MenuMic = 1002'u64
+  MenuVision = 1003'u64
+  MenuControl = 1004'u64
+  MenuIdleSpeak = 1005'u64
+  MenuWatchMonBase = 2000'u64
+  MenuMicDefault = 2999'u64
+  MenuMicBase = 3000'u64
+  MenuFpsBase = 3500'u64
+  MenuToggleUsageBadge = 1011'u64
+  MenuResetUsage = 1012'u64
+  MenuChangeBilling = 1013'u64
+  MenuDrawer = 1007'u64
+  MenuPin = 1008'u64
+  MenuStop = 1009'u64
+  MenuExit = 1010'u64
+
+  FpsPresets* = [0.2, 1.0, 4.0, 30.0, 60.0]
+
+type
+  HitZone = enum
+    hzNone
+    hzIcon
+    hzMic
+
+  LogEntry = object
+    kind: LogKind
+    text: string
+    ts: string
+
+  AppUi* = ref object
+    hwnd*: HWND
+    hEdit*: HWND
+    hEditFont*: HFONT
+    hEditBrush*: HBRUSH
+    hAppIcon*: HICON
+    hOverlay*: HWND
+    overlayPhase*: int32
+    overlayEndMs*: int64
+    monitorNoticeUntilMs*: int64
+    monitorNoticeText*: string
+    origEditProc*: WNDPROC
+    gpToken*: ULONG_PTR
+
+    cfg*: SpacefallConfig
+    auth*: GCloudAuth
+    monitors*: seq[MonitorInfo]
+    hudMonitor*: MonitorInfo
+    watchMonitor*: MonitorInfo
+    client*: GeminiLiveClient
+
+    alwaysOnTop*: bool
+    drawerOpen*: bool
+    showUsageBadge*: bool
+    billingSnapshot*: UsageSnapshot
+    mics*: seq[MicDevice]
+    hovered*: HitZone
+    iconRect*: RECT
+    micRect*: RECT
+    animPhase*: float32
+    connecting*: Atomic[bool]
+
+    # Icon drag vs click tracking
+    draggingIcon*: bool
+    dragStartPt*: POINT
+
+    logLock*: Lock
+    logs*: seq[LogEntry]
+    lastCue*: string
+
+    authLock*: Lock
+    authInitThread*: Thread[AppUi]
+    authInitActive*: bool
+    connectThread*: Thread[AppUi]
+    connectThreadActive*: bool
+
+var gApp*: AppUi
+
+# ---- GDI+ Drawing Helpers ----
+
+proc addRoundedRect(path: GpPath, x, y, w, h, r: cfloat) =
+  let d = r * 2.0'f32
+  discard GdipAddPathArc(path, x, y, d, d, 180.0, 90.0)
+  discard GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0)
+  discard GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0)
+  discard GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0)
+  discard GdipClosePathFigure(path)
+
+proc fillRoundRect(g: GpGraphics, x, y, w, h, r: cfloat, color: uint32) =
+  var path: GpPath = nil
+  var brush: GpSolidFill = nil
+  if GdipCreatePath(0, addr path) == 0 and path != nil:
+    addRoundedRect(path, x, y, w, h, r)
+    if GdipCreateSolidFill(color, addr brush) == 0 and brush != nil:
+      discard GdipFillPath(g, brush, path)
+      discard GdipDeleteBrush(brush)
+    discard GdipDeletePath(path)
+
+proc strokeRoundRect(g: GpGraphics, x, y, w, h, r: cfloat, color: uint32, width: cfloat = 1.0'f32) =
+  var path: GpPath = nil
+  var pen: GpPen = nil
+  if GdipCreatePath(0, addr path) == 0 and path != nil:
+    addRoundedRect(path, x, y, w, h, r)
+    if GdipCreatePen1(color, width, UnitPixel, addr pen) == 0 and pen != nil:
+      discard GdipDrawPath(g, pen, path)
+      discard GdipDeletePen(pen)
+    discard GdipDeletePath(path)
+
+proc drawTextGdip(g: GpGraphics, text: string, x, y, w, h: cfloat,
+                  size: cfloat, color: uint32, bold = false,
+                  hAlign = StringAlignmentNear, vAlign = StringAlignmentCenter) =
+  if text.len == 0:
+    return
+  let fnW = toWide("Segoe UI")
+  var fam: GpFontFamily = nil
+  if GdipCreateFontFamilyFromName(addr fnW[0], nil, addr fam) != 0 or fam == nil:
+    return
+  defer: discard GdipDeleteFontFamily(fam)
+
+  var fnt: GpFont = nil
+  let style = if bold: FontStyleBold else: FontStyleRegular
+  if GdipCreateFont(fam, size, style, UnitPixel, addr fnt) != 0 or fnt == nil:
+    return
+  defer: discard GdipDeleteFont(fnt)
+
+  var fmt: GpStringFormat = nil
+  if GdipCreateStringFormat(0, 0, addr fmt) != 0 or fmt == nil:
+    return
+  defer: discard GdipDeleteStringFormat(fmt)
+
+  discard GdipSetStringFormatAlign(fmt, hAlign)
+  discard GdipSetStringFormatLineAlign(fmt, vAlign)
+  discard GdipSetStringFormatTrimming(fmt, StringTrimmingEllipsisCharacter)
+
+  var brush: GpSolidFill = nil
+  if GdipCreateSolidFill(color, addr brush) == 0 and brush != nil:
+    let txtW = toWide(text)
+    var rc = RectF(X: x, Y: y, Width: w, Height: h)
+    discard GdipDrawString(g, addr txtW[0], INT(txtW.len - 1), fnt, addr rc, fmt, brush)
+    discard GdipDeleteBrush(brush)
+
+# ---- Spacefall Vector Emblem & Mic Icon ----
+
+proc drawSpacefallIcon(g: GpGraphics, cx, cy, radius: cfloat, accent: uint32, pulse: cfloat, hovered: bool) =
+  ## Draws the minimalist Spacefall orbital emblem on the left of the titlebar.
+  # Soft ambient halo
+  let haloR = radius + 3.0'f32 + pulse * 3.5'f32
+  var haloBrush: GpSolidFill = nil
+  let haloAlpha = if hovered: 0x44000000'u32 else: 0x2A000000'u32
+  if GdipCreateSolidFill((accent and 0x00FFFFFF'u32) or haloAlpha, addr haloBrush) == 0:
+    discard GdipFillEllipse(g, haloBrush, cx - haloR, cy - haloR, haloR * 2.0, haloR * 2.0)
+    discard GdipDeleteBrush(haloBrush)
+
+  # Dark medallion base
+  var baseBrush: GpSolidFill = nil
+  if GdipCreateSolidFill(ARGB(255, 18, 23, 36), addr baseBrush) == 0:
+    discard GdipFillEllipse(g, baseBrush, cx - radius, cy - radius, radius * 2.0, radius * 2.0)
+    discard GdipDeleteBrush(baseBrush)
+
+  # Outer glowing ring
+  var ringPen: GpPen = nil
+  if GdipCreatePen1(accent, 2.0'f32, UnitPixel, addr ringPen) == 0:
+    discard GdipDrawEllipse(g, ringPen, cx - radius + 1.0, cy - radius + 1.0, (radius - 1.0) * 2.0, (radius - 1.0) * 2.0)
+    discard GdipDeletePen(ringPen)
+
+  # Inner orbital arc (Spacefall sweep)
+  var arcPen: GpPen = nil
+  if GdipCreatePen1(ARGB(235, 224, 242, 254), 1.7'f32, UnitPixel, addr arcPen) == 0:
+    let ir = radius * 0.56'f32
+    discard GdipDrawArc(g, arcPen, cx - ir, cy - ir, ir * 2.0, ir * 2.0, 210.0, 210.0)
+    discard GdipDeletePen(arcPen)
+
+  # Radiant center spark / core
+  let coreR = 3.6'f32 + pulse * 1.4'f32
+  var coreBrush: GpSolidFill = nil
+  if GdipCreateSolidFill(accent, addr coreBrush) == 0:
+    discard GdipFillEllipse(g, coreBrush, cx - coreR, cy - coreR, coreR * 2.0, coreR * 2.0)
+    discard GdipDeleteBrush(coreBrush)
+
+  # Tiny falling star satellite dot on the upper-right orbit
+  var dotBrush: GpSolidFill = nil
+  if GdipCreateSolidFill(ARGB(255, 255, 255, 255), addr dotBrush) == 0:
+    let dx = cx + radius * 0.42'f32
+    let dy = cy - radius * 0.42'f32
+    discard GdipFillEllipse(g, dotBrush, dx - 1.6, dy - 1.6, 3.2, 3.2)
+    discard GdipDeleteBrush(dotBrush)
+
+proc drawMicIcon(g: GpGraphics, cx, cy: cfloat, live, muted, hovered: bool, micLevel: float32) =
+  ## Draws a crisp minimalist microphone button on the right of the titlebar.
+  let btnR = 17.0'f32
+  let bgColor =
+    if live and not muted:
+      if hovered: ARGB(255, 20, 184, 166) else: ARGB(255, 13, 148, 136)
+    elif live and muted:
+      if hovered: ARGB(255, 136, 19, 55) else: ARGB(255, 88, 20, 42)
+    else:
+      if hovered: ARGB(255, 34, 42, 62) else: ARGB(255, 22, 28, 42)
+
+  # Subtle live mic pulse ring
+  if live and not muted and micLevel > 0.03'f32:
+    let pr = btnR + 2.0'f32 + micLevel * 6.0'f32
+    var pBrush: GpSolidFill = nil
+    if GdipCreateSolidFill(ARGB(70, 45, 212, 191), addr pBrush) == 0:
+      discard GdipFillEllipse(g, pBrush, cx - pr, cy - pr, pr * 2.0, pr * 2.0)
+      discard GdipDeleteBrush(pBrush)
+
+  var bgBrush: GpSolidFill = nil
+  if GdipCreateSolidFill(bgColor, addr bgBrush) == 0:
+    discard GdipFillEllipse(g, bgBrush, cx - btnR, cy - btnR, btnR * 2.0, btnR * 2.0)
+    discard GdipDeleteBrush(bgBrush)
+
+  let strokeCol =
+    if live and not muted: ARGB(255, 255, 255, 255)
+    elif live and muted: ARGB(255, 253, 164, 175)
+    elif hovered: ARGB(255, 240, 246, 255)
+    else: ARGB(255, 176, 190, 214)
+
+  # Mic capsule (rounded pill centered slightly above cy)
+  let capW = 6.6'f32
+  let capH = 11.0'f32
+  fillRoundRect(g, cx - capW * 0.5, cy - 8.5, capW, capH, 3.2, strokeCol)
+
+  # Mic cradle arc + stem + base
+  var pen: GpPen = nil
+  if GdipCreatePen1(strokeCol, 1.7'f32, UnitPixel, addr pen) == 0:
+    discard GdipDrawArc(g, pen, cx - 6.2, cy - 6.5, 12.4, 11.5, 0.0, 180.0)
+    discard GdipDrawLine(g, pen, cx, cy + 5.0, cx, cy + 8.6)
+    discard GdipDrawLine(g, pen, cx - 3.8, cy + 8.6, cx + 3.8, cy + 8.6)
+    discard GdipDeletePen(pen)
+
+  # Diagonal mute slash when muted during live session
+  if live and muted:
+    var slashPen: GpPen = nil
+    if GdipCreatePen1(ARGB(255, 251, 113, 133), 2.0'f32, UnitPixel, addr slashPen) == 0:
+      discard GdipDrawLine(g, slashPen, cx - 8.0, cy - 8.0, cx + 8.0, cy + 8.0)
+      discard GdipDeletePen(slashPen)
+
+proc createAppWindowIcon(): HICON =
+  ## Synthesizes a native 32x32 Win32 HICON matching the Spacefall emblem.
+  let sz = 32'i32
+  let hScreenDC = GetDC(nil)
+  if hScreenDC == nil:
+    return nil
+  defer: discard ReleaseDC(nil, hScreenDC)
+
+  let hMemDC = CreateCompatibleDC(hScreenDC)
+  let hColorBmp = CreateCompatibleBitmap(hScreenDC, sz, sz)
+  let hMaskBmp = CreateCompatibleBitmap(hScreenDC, sz, sz)
+  let oldBmp = SelectObject(hMemDC, hColorBmp)
+
+  var g: GpGraphics = nil
+  if GdipCreateFromHDC(hMemDC, addr g) == 0 and g != nil:
+    discard GdipSetSmoothingMode(g, SmoothingModeAntiAlias)
+    discard GdipGraphicsClear(g, ARGB(255, 12, 16, 26))
+    drawSpacefallIcon(g, 16.0, 16.0, 13.0, ARGB(255, 45, 212, 191), 0.2, false)
+    discard GdipDeleteGraphics(g)
+
+  discard SelectObject(hMemDC, oldBmp)
+  discard DeleteDC(hMemDC)
+
+  var ii: ICONINFO
+  ii.fIcon = 1
+  ii.xHotspot = 0
+  ii.yHotspot = 0
+  ii.hbmMask = hMaskBmp
+  ii.hbmColor = hColorBmp
+  result = CreateIconIndirect(addr ii)
+  discard DeleteObject(hColorBmp)
+  discard DeleteObject(hMaskBmp)
+
+# ---- Logging & Placeholder Cue ----
+
+proc pad2(v: uint16): string {.inline.} =
+  if v < 10'u16: "0" & $v else: $v
+
+proc appendLog*(app: AppUi, kind: LogKind, msg: string) {.gcsafe.} =
+  var st: SYSTEMTIME
+  GetLocalTime(addr st)
+  let stamp = pad2(st.wHour) & ":" & pad2(st.wMinute) & ":" & pad2(st.wSecond)
+  withLock(app.logLock):
+    if (kind == lkGemini or kind == lkUser) and app.logs.len > 0 and app.logs[^1].kind == kind and app.logs[^1].text.len < 200:
+      let prev = app.logs[^1].text
+      if not prev.endsWith(".") and not prev.endsWith("!") and not prev.endsWith("?"):
+        let sep = if prev.endsWith(" ") or msg.startsWith(" "): "" else: " "
+        app.logs[^1].text = prev & sep & msg
+      else:
+        app.logs.add(LogEntry(kind: kind, text: msg, ts: stamp))
+    else:
+      app.logs.add(LogEntry(kind: kind, text: msg, ts: stamp))
+    if app.logs.len > 80:
+      app.logs.delete(0)
+    # Keep a concise live status cue for the minimal single-bar placeholder
+    case kind
+    of lkError: app.lastCue = "Error: " & msg
+    of lkTool: app.lastCue = "Action: " & msg
+    of lkGemini: app.lastCue = msg
+    of lkSystem: app.lastCue = msg
+    of lkUser: discard
+  if app.hwnd != nil:
+    discard PostMessageW(app.hwnd, WM_APP_UPDATE, 0, 0)
+
+proc uiNowMs(): int64 {.inline.} =
+  int64(epochTime() * 1000.0)
+
+proc watchMonitorFullName(app: AppUi): string {.inline.} =
+  if app.watchMonitor.displayName.len > 0: app.watchMonitor.displayName
+  else: app.watchMonitor.name
+
+proc updateWindowTitle(app: AppUi) =
+  if app.hwnd == nil:
+    return
+  let monTitle = app.watchMonitorFullName()
+  let titleW = toWide("Spacefall — " & monTitle & " (" & app.watchMonitor.name & ")")
+  discard SetWindowTextW(app.hwnd, addr titleW[0])
+
+# ---- Marching Ants Red Monitor Border Overlay ----
+
+proc drawMarchingAntsBorder(hdc: HDC, w, h, phase: int32) =
+  ## Draws a crisp 6px marching-ants red dashed border around the monitor perimeter
+  ## on a color-keyed transparent background (RGB(1, 0, 1)).
+  let keyBrush = CreateSolidBrush(RGB(1, 0, 1))
+  let redBrush = CreateSolidBrush(RGB(255, 34, 56))
+  let brightBrush = CreateSolidBrush(RGB(255, 160, 170))
+  defer:
+    discard DeleteObject(keyBrush)
+    discard DeleteObject(redBrush)
+    discard DeleteObject(brightBrush)
+
+  var fullRc = RECT(left: 0, top: 0, right: w, bottom: h)
+  discard FillRect(hdc, addr fullRc, keyBrush)
+
+  const
+    Border = 6'i32
+    Dash = 28'i32
+    Gap = 16'i32
+    Period = Dash + Gap
+
+  proc drawDashRect(x1, y1, x2, y2: int32, horiz: bool) =
+    var r = RECT(
+      left: max(0'i32, x1),
+      top: max(0'i32, y1),
+      right: min(w, x2),
+      bottom: min(h, y2)
+    )
+    if r.right > r.left and r.bottom > r.top:
+      discard FillRect(hdc, addr r, redBrush)
+      # Crisp 1px inner highlight for visibility on dark & light wallpapers
+      var hi = r
+      if horiz:
+        hi.bottom = min(r.bottom, r.top + 1)
+      else:
+        hi.right = min(r.right, r.left + 1)
+      discard FillRect(hdc, addr hi, brightBrush)
+
+  # Top edge: marches left -> right
+  let offTop = ((phase mod Period) + Period) mod Period
+  var x = offTop - Period
+  while x < w:
+    drawDashRect(x, 0, x + Dash, Border, true)
+    x += Period
+
+  # Right edge: marches top -> bottom (continuous from top-right corner)
+  let offRight = (((phase - w) mod Period) + Period) mod Period
+  var y = offRight - Period
+  while y < h:
+    drawDashRect(w - Border, y, w, y + Dash, false)
+    y += Period
+
+  # Bottom edge: marches right -> left (continuous from bottom-right corner)
+  let offBottom = (((phase - (w + h)) mod Period) + Period) mod Period
+  var bx = w - offBottom + Period
+  while bx > -Period:
+    drawDashRect(bx - Dash, h - Border, bx, h, true)
+    bx -= Period
+
+  # Left edge: marches bottom -> top (continuous from bottom-left corner)
+  let offLeft = (((phase - (w * 2 + h)) mod Period) + Period) mod Period
+  var by = h - offLeft + Period
+  while by > -Period:
+    drawDashRect(0, by - Dash, Border, by, false)
+    by -= Period
+
+proc overlayWndProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM): LRESULT {.stdcall.} =
+  case msg
+  of WM_ERASEBKGND:
+    return 1
+  of WM_TIMER:
+    if wParam == TimerOverlayId and gApp != nil:
+      gApp.overlayPhase = (gApp.overlayPhase + 4) mod 4400
+      if uiNowMs() >= gApp.overlayEndMs:
+        discard KillTimer(hwnd, TimerOverlayId)
+        discard DestroyWindow(hwnd)
+        if gApp.hOverlay == hwnd:
+          gApp.hOverlay = nil
+        return 0
+      discard InvalidateRect(hwnd, nil, 0)
+    return 0
+  of WM_PAINT:
+    var ps: PAINTSTRUCT
+    let hdc = BeginPaint(hwnd, addr ps)
+    var rc: RECT
+    discard GetClientRect(hwnd, addr rc)
+    let memDC = CreateCompatibleDC(hdc)
+    let memBmp = CreateCompatibleBitmap(hdc, rc.width, rc.height)
+    let oldBmp = SelectObject(memDC, memBmp)
+    let phase = if gApp != nil: gApp.overlayPhase else: 0'i32
+    drawMarchingAntsBorder(memDC, rc.width, rc.height, phase)
+    discard BitBlt(hdc, 0, 0, rc.width, rc.height, memDC, 0, 0, SRCCOPY)
+    discard SelectObject(memDC, oldBmp)
+    discard DeleteObject(memBmp)
+    discard DeleteDC(memDC)
+    discard EndPaint(hwnd, addr ps)
+    return 0
+  of WM_DESTROY:
+    if gApp != nil and gApp.hOverlay == hwnd:
+      gApp.hOverlay = nil
+    return 0
+  else:
+    return DefWindowProcW(hwnd, msg, wParam, lParam)
+
+proc showMonitorHighlight*(app: AppUi, mon: MonitorInfo) =
+  ## Shows a click-through red marching-ants border around `mon` for ~3 seconds.
+  if app.hOverlay != nil:
+    discard KillTimer(app.hOverlay, TimerOverlayId)
+    discard DestroyWindow(app.hOverlay)
+    app.hOverlay = nil
+
+  let hInst = GetModuleHandleW(nil)
+  let clsW = toWide(OverlayClassName)
+  let titleW = toWide("Spacefall Monitor Highlight")
+  let rc = mon.bounds
+
+  app.overlayPhase = 0
+  app.overlayEndMs = uiNowMs() + OverlayDurationMs
+  app.hOverlay = CreateWindowExW(
+    WS_EX_TOPMOST or WS_EX_TOOLWINDOW or WS_EX_NOACTIVATE or WS_EX_TRANSPARENT or WS_EX_LAYERED,
+    addr clsW[0],
+    addr titleW[0],
+    WS_POPUP or WS_VISIBLE,
+    rc.left, rc.top, rc.width, rc.height,
+    nil, nil, hInst, nil
+  )
+  if app.hOverlay != nil:
+    discard SetLayeredWindowAttributes(app.hOverlay, RGB(1, 0, 1), 0, LWA_COLORKEY)
+    discard SetWindowPos(app.hOverlay, HWND_TOPMOST, rc.left, rc.top, rc.width, rc.height, SWP_NOACTIVATE or SWP_SHOWWINDOW)
+    discard SetTimer(app.hOverlay, TimerOverlayId, 33, nil)
+    discard InvalidateRect(app.hOverlay, nil, 0)
+
+proc selectWatchMonitor*(app: AppUi, idx: int) =
+  if app.monitors.len == 0:
+    return
+  let clamped = ((idx mod app.monitors.len) + app.monitors.len) mod app.monitors.len
+  app.watchMonitor = app.monitors[clamped]
+  app.client.autoState.targetMonitor = app.watchMonitor.bounds
+  let fullName = app.watchMonitorFullName()
+  app.updateWindowTitle()
+  app.monitorNoticeText = "Watching " & fullName & " (" & $app.watchMonitor.bounds.width & "x" & $app.watchMonitor.bounds.height & ")"
+  app.monitorNoticeUntilMs = uiNowMs() + OverlayDurationMs
+  app.showMonitorHighlight(app.watchMonitor)
+  app.appendLog(lkSystem, "Watching " & fullName & " [" & app.watchMonitor.name & "]")
+  if app.client.running.load() and app.client.setupReady.load() and app.client.visionOn.load():
+    app.client.sendScreenFrame()
+  discard InvalidateRect(app.hwnd, nil, 0)
+  if app.hEdit != nil:
+    discard InvalidateRect(app.hEdit, nil, 1)
+
+proc switchWatchMonitor*(app: AppUi) =
+  if app.monitors.len <= 1:
+    app.showMonitorHighlight(app.watchMonitor)
+    return
+  var curIdx = 0
+  for i, m in app.monitors:
+    if m.name == app.watchMonitor.name:
+      curIdx = i
+      break
+  app.selectWatchMonitor(curIdx + 1)
+
+proc getPlaceholderCue(app: AppUi): string =
+  let monName = app.watchMonitorFullName()
+  if app.monitorNoticeText.len > 0 and uiNowMs() < app.monitorNoticeUntilMs:
+    return app.monitorNoticeText
+  let st = if app.client != nil: app.client.getState() else: lsDisconnected
+  if app.connecting.load() or st == lsConnecting:
+    return "Connecting [" & monName & "]..."
+  withLock(app.logLock):
+    if app.lastCue.len > 0 and (st == lsError or st == lsActing):
+      return app.lastCue
+  case st
+  of lsLive:
+    let muted = app.client != nil and app.client.audioIn.isMuted()
+    if muted: return "Live [" & monName & ", muted] — type..."
+    else: return "Listening [" & monName & "] — speak or type..."
+  of lsActing:
+    return "Acting on " & monName & "..."
+  of lsError:
+    return "Connection error — click icon to retry"
+  else:
+    return "Ask Spacefall [" & monName & "]..."
+
+# ---- Background Workers ----
+
+proc connectWorker(app: AppUi) {.thread.} =
+  let res = app.client.connect()
+  app.connecting.store(false)
+  if not res.ok:
+    app.appendLog(lkError, res.err)
+  if app.hwnd != nil:
+    discard PostMessageW(app.hwnd, WM_APP_UPDATE, 0, 0)
+
+proc startConnect*(app: AppUi) =
+  if app.connecting.load() or (app.client != nil and app.client.running.load()):
+    return
+  if app.connectThreadActive:
+    joinThread(app.connectThread)
+    app.connectThreadActive = false
+  app.connecting.store(true)
+  app.appendLog(lkSystem, "Connecting (" & app.cfg.project & ")...")
+  createThread(app.connectThread, connectWorker, app)
+  app.connectThreadActive = true
+
+proc toggleConnect*(app: AppUi) =
+  if app.connecting.load():
+    return
+  if app.client != nil and app.client.running.load():
+    app.client.disconnect()
+    app.appendLog(lkSystem, "Disconnected.")
+    discard InvalidateRect(app.hwnd, nil, 0)
+    if app.hEdit != nil:
+      discard InvalidateRect(app.hEdit, nil, 1)
+  else:
+    app.startConnect()
+
+proc authInitWorker(app: AppUi) {.thread.} =
+  let a = initGCloudAuth()
+  withLock(app.authLock):
+    app.auth = a
+    if app.cfg.project.len == 0 and a.project.len > 0:
+      app.cfg.project = a.project
+  if app.client != nil:
+    app.client.auth = a
+    if app.client.cfg.project.len == 0 and a.project.len > 0:
+      app.client.cfg.project = a.project
+  if a.account.len > 0:
+    app.appendLog(lkSystem, "Ready: " & a.account & " (" & app.cfg.project & ")")
+  elif a.gcloudBin.len == 0:
+    app.appendLog(lkError, "gcloud CLI not found in PATH.")
+  if app.hwnd != nil:
+    discard PostMessageW(app.hwnd, WM_APP_UPDATE, 0, 0)
+
+proc submitInputText*(app: AppUi) =
+  if app.hEdit == nil:
+    return
+  let n = GetWindowTextLengthW(app.hEdit)
+  if n <= 0:
+    return
+  var buf = newSeq[uint16](n + 2)
+  let got = GetWindowTextW(app.hEdit, addr buf[0], n + 1)
+  if got > 0:
+    let txt = fromWide(buf[0 ..< got]).strip()
+    let emptyW = toWide("")
+    discard SetWindowTextW(app.hEdit, addr emptyW[0])
+    if txt.len > 0:
+      if app.client.running.load() and app.client.setupReady.load():
+        discard app.client.sendTextPrompt(txt)
+      else:
+        app.client.queuePrompt(txt)
+        app.startConnect()
+
+# ---- Layout & Geometry ----
+
+proc ptInRect(r: RECT, x, y: int32): bool {.inline.} =
+  x >= r.left and x <= r.right and y >= r.top and y <= r.bottom
+
+proc formatCompactTokens(t: int64): string =
+  if t >= 1_000_000:
+    return formatFloat(float64(t) / 1_000_000.0, ffDecimal, 2) & "M"
+  elif t >= 1000:
+    return formatFloat(float64(t) / 1000.0, ffDecimal, 1) & "k"
+  else:
+    return $t
+
+proc formatUsd(v: float64): string =
+  if v < 0.10: "$" & formatFloat(v, ffDecimal, 3)
+  else: "$" & formatFloat(v, ffDecimal, 2)
+
+proc formatInr(v: float64): string =
+  "₹" & formatFloat(v, ffDecimal, 2)
+
+proc refreshBillingSnapshot(app: AppUi) =
+  if app.client != nil:
+    app.billingSnapshot = app.client.getUsageSnapshot()
+
+proc updateLayout*(app: AppUi, w, h: int32) =
+  app.iconRect = RECT(left: 10, top: 10, right: 44, bottom: 44)
+  app.micRect = RECT(left: w - 46, top: 10, right: w - 10, bottom: 44)
+  if app.hEdit != nil:
+    let editX = 56'i32
+    let usageReserve = if app.showUsageBadge: 158'i32 else: 0'i32
+    let editW = max(80'i32, w - 56 - 56 - usageReserve)
+    discard MoveWindow(app.hEdit, editX, 16, editW, 24, 1)
+
+proc toggleDrawer*(app: AppUi) =
+  app.drawerOpen = not app.drawerOpen
+  var rc: RECT
+  discard GetWindowRect(app.hwnd, addr rc)
+  let newH = if app.drawerOpen: BarHeight + DrawerHeight else: BarHeight
+  discard MoveWindow(app.hwnd, rc.left, rc.top, BarWidth, newH, 1)
+  discard InvalidateRect(app.hwnd, nil, 0)
+
+# ---- Painting (Single-Bar Minimalist HUD) ----
+
+proc paintWindow*(app: AppUi, hdc: HDC, w, h: int32) =
+  let memDC = CreateCompatibleDC(hdc)
+  let memBmp = CreateCompatibleBitmap(hdc, w, h)
+  let oldBmp = SelectObject(memDC, memBmp)
+  defer:
+    discard SelectObject(memDC, oldBmp)
+    discard DeleteObject(memBmp)
+    discard DeleteDC(memDC)
+
+  var g: GpGraphics = nil
+  if GdipCreateFromHDC(memDC, addr g) != 0 or g == nil:
+    return
+  defer: discard GdipDeleteGraphics(g)
+
+  discard GdipSetSmoothingMode(g, SmoothingModeAntiAlias)
+  discard GdipSetTextRenderingHint(g, TextRenderingHintClearTypeGridFit)
+
+  # Sleek deep obsidian glass background
+  discard GdipGraphicsClear(g, ARGB(255, 14, 18, 28))
+
+  let st = if app.client != nil: app.client.getState() else: lsDisconnected
+  let micLvl = if app.client != nil: app.client.audioIn.getLevel() else: 0.0'f32
+  let outLvl = if app.client != nil: app.client.audioOut.getLevel() else: 0.0'f32
+  let speaking = outLvl > 0.02'f32
+  let isLive = app.client != nil and app.client.running.load()
+  let micMuted = app.client != nil and app.client.audioIn.isMuted()
+
+  let accent =
+    if st == lsActing: ARGB(255, 251, 146, 60)
+    elif speaking: ARGB(255, 167, 139, 250)
+    elif isLive: ARGB(255, 45, 212, 191)
+    elif app.connecting.load() or st == lsConnecting: ARGB(255, 250, 204, 21)
+    elif st == lsError: ARGB(255, 244, 63, 94)
+    else: ARGB(255, 99, 102, 241)
+
+  # Subtle illuminated rim around the single bar
+  let rimColor = if isLive: (accent and 0x00FFFFFF'u32) or 0x88000000'u32 else: ARGB(150, 48, 58, 84)
+  strokeRoundRect(g, 0.5, 0.5, cfloat(w) - 1.0, cfloat(h) - 1.0, 12.0, rimColor, 1.0)
+
+  # 1. Left: Spacefall Titlebar Icon
+  let pulse =
+    if isLive or app.connecting.load(): max(max(micLvl, outLvl), (sin(app.animPhase) + 1.0'f32) * 0.25'f32)
+    else: (sin(app.animPhase * 0.5'f32) + 1.0'f32) * 0.12'f32
+  drawSpacefallIcon(g, 27.0, 27.0, 14.0, accent, pulse, app.hovered == hzIcon)
+
+  # 2. Middle: Textbox sits seamlessly at x=56..w-56 (narrowed cleanly when usage badge is enabled)
+
+  # Optional compact usage badge beside the Mic icon (refreshed when right-click opens)
+  if app.showUsageBadge:
+    let badgeW = 150.0'f32
+    let badgeX = cfloat(w - 52) - badgeW
+    fillRoundRect(g, badgeX, 15.0, badgeW, 24.0, 12.0, ARGB(255, 22, 28, 42))
+    strokeRoundRect(g, badgeX, 15.0, badgeW, 24.0, 12.0, ARGB(140, 56, 70, 102), 1.0)
+    let badgeTxt = formatCompactTokens(app.billingSnapshot.totalTokens) & " · " &
+                   formatUsd(app.billingSnapshot.usd) & " · " &
+                   formatInr(app.billingSnapshot.inr)
+    drawTextGdip(g, badgeTxt, badgeX + 4.0, 15.0, badgeW - 8.0, 24.0, 10.5,
+      ARGB(255, 168, 184, 212), hAlign = StringAlignmentCenter)
+
+  # 3. Right: Minimalist Mic Icon button
+  drawMicIcon(g, cfloat(w - 28), 27.0, isLive, micMuted, app.hovered == hzMic, micLvl)
+
+  # Optional hidden drawer (only visible if user double-clicks icon or enables via right-click menu)
+  if app.drawerOpen and h > BarHeight + 20:
+    var divPen: GpPen = nil
+    if GdipCreatePen1(ARGB(90, 56, 70, 100), 1.0, UnitPixel, addr divPen) == 0:
+      discard GdipDrawLine(g, divPen, 16.0, cfloat(BarHeight), cfloat(w - 16), cfloat(BarHeight))
+      discard GdipDeletePen(divPen)
+
+    var items: seq[LogEntry]
+    withLock(app.logLock):
+      items = app.logs
+
+    let maxRows = 5
+    let startIdx = max(0, items.len - maxRows)
+    var y = cfloat(BarHeight + 10)
+    for i in startIdx ..< items.len:
+      let e = items[i]
+      let (tag, col) = case e.kind
+        of lkUser: ("YOU", ARGB(255, 56, 189, 248))
+        of lkGemini: ("AI", ARGB(255, 167, 139, 250))
+        of lkTool: ("ACT", ARGB(255, 251, 146, 60))
+        of lkError: ("ERR", ARGB(255, 244, 63, 94))
+        of lkSystem: ("SYS", ARGB(255, 148, 163, 184))
+      drawTextGdip(g, tag, 18.0, y, 36.0, 26.0, 10.0, col, bold = true)
+      drawTextGdip(g, e.text, 56.0, y, cfloat(w - 72), 26.0, 11.5, ARGB(255, 224, 232, 246))
+      y += 30.0
+
+  discard BitBlt(hdc, 0, 0, w, h, memDC, 0, 0, SRCCOPY)
+
+# ---- Subclassed Borderless Edit Control (Placeholder + Enter + Esc) ----
+
+proc editSubclassProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM): LRESULT {.stdcall.} =
+  if msg == WM_KEYDOWN:
+    if wParam == uint64(VK_RETURN):
+      if gApp != nil:
+        gApp.submitInputText()
+      return 0
+    elif wParam == uint64(VK_ESCAPE):
+      if gApp != nil and gApp.client != nil:
+        gApp.client.emergencyStop()
+      return 0
+  elif msg == WM_CHAR and wParam == uint64(VK_RETURN):
+    return 0
+  elif msg == WM_RBUTTONUP:
+    # Forward right-click to main window so right-click menu works anywhere on the bar
+    if gApp != nil and gApp.hwnd != nil:
+      discard PostMessageW(gApp.hwnd, WM_RBUTTONUP, wParam, lParam)
+    return 0
+
+  let res =
+    if gApp != nil and gApp.origEditProc != nil:
+      CallWindowProcW(gApp.origEditProc, hwnd, msg, wParam, lParam)
+    else:
+      DefWindowProcW(hwnd, msg, wParam, lParam)
+
+  if msg == WM_PAINT and gApp != nil and GetWindowTextLengthW(hwnd) == 0:
+    # Draw crisp subtle placeholder text when textbox is empty
+    let hdc = GetDC(hwnd)
+    if hdc != nil:
+      var rc: RECT
+      discard GetClientRect(hwnd, addr rc)
+      let oldFont = SelectObject(hdc, gApp.hEditFont)
+      discard SetBkMode(hdc, TRANSPARENT)
+      discard SetTextColor(hdc, RGB(112, 128, 158))
+      let cueW = toWide(gApp.getPlaceholderCue())
+      discard DrawTextW(hdc, addr cueW[0], INT(cueW.len - 1), addr rc, DT_LEFT or DT_VCENTER or DT_SINGLELINE)
+      discard SelectObject(hdc, oldFont)
+      discard ReleaseDC(hwnd, hdc)
+
+  return res
+
+# ---- Context Menu (Right-Click Anywhere on the Bar) ----
+
+proc applyNewSettings(app: AppUi, newCfg: SpacefallConfig, newAuth: GCloudAuth) =
+  app.cfg = newCfg
+  app.showUsageBadge = newCfg.showUsageBesideMic
+  withLock(app.authLock):
+    app.auth = newAuth
+  if app.client != nil:
+    let wasLive = app.client.running.load()
+    if wasLive:
+      app.client.disconnect()
+    app.client.cfg = newCfg
+    app.client.auth = newAuth
+    app.client.setFps(newCfg.fps)
+    app.client.visionOn.store(newCfg.visionEnabled)
+    app.client.idleNarrationOn.store(newCfg.idleCommentarySec > 0)
+    app.client.autoState.enabled.store(newCfg.controlEnabled)
+  app.appendLog(lkSystem, "Settings saved (" &
+    (if newCfg.backend == "apikey": "API Key" else: "Project: " & newCfg.project & ", Billing: " & newCfg.billingAccountId) & ")")
+  var rc: RECT
+  discard GetClientRect(app.hwnd, addr rc)
+  app.updateLayout(rc.width, rc.height)
+  discard InvalidateRect(app.hwnd, nil, 0)
+  if app.hEdit != nil:
+    discard InvalidateRect(app.hEdit, nil, 1)
+
+proc openAccountSettings*(app: AppUi) =
+  var curAuth: GCloudAuth
+  withLock(app.authLock):
+    curAuth = app.auth
+  let cb: SettingsSavedCallback = proc(newCfg: SpacefallConfig, newAuth: GCloudAuth) {.gcsafe.} =
+    app.applyNewSettings(newCfg, newAuth)
+  openSettingsDialog(app.hwnd, app.hudMonitor, app.cfg, curAuth, app.hAppIcon, cb)
+
+proc showContextMenu(app: AppUi) =
+  let hMenu = CreatePopupMenu()
+  if hMenu == nil:
+    return
+  defer: discard DestroyMenu(hMenu)
+
+  # Refresh microphones and billing snapshot only when the right-click menu opens
+  app.mics = enumerateMicrophones()
+  app.refreshBillingSnapshot()
+  if app.showUsageBadge:
+    discard InvalidateRect(app.hwnd, nil, 0)
+
+  let isLive = app.client != nil and app.client.running.load()
+  let micMuted = app.client != nil and app.client.audioIn.isMuted()
+  let visOn = app.client != nil and app.client.visionOn.load()
+  let ctrlOn = app.client != nil and app.client.autoState.enabled.load() and not app.client.autoState.emergencyStopped.load()
+  let idleOn = app.client != nil and app.client.idleNarrationOn.load()
+
+  proc addItem(menu: HMENU, id: uint64, label: string, checked = false, disabled = false) =
+    let w = toWide(label)
+    var flags = MF_STRING
+    if checked: flags = flags or MF_CHECKED
+    if disabled: flags = flags or MF_GRAYED or MF_DISABLED
+    discard AppendMenuW(menu, flags, id, addr w[0])
+
+  addItem(hMenu, MenuConnect, if isLive: "Disconnect Live" else: "Connect Gemini Live")
+  addItem(hMenu, MenuMic, if micMuted: "Unmute Mic (Ctrl+Alt+Space)" else: "Mute Mic (Ctrl+Alt+Space)", not micMuted)
+  discard AppendMenuW(hMenu, MF_SEPARATOR, 0, nil)
+  addItem(hMenu, MenuVision, "Screen Vision", visOn)
+
+  # Broadcast FPS submenu (0.2, 1, 4, 30, 60 fps)
+  let hFpsSub = CreatePopupMenu()
+  if hFpsSub != nil:
+    for i, f in FpsPresets:
+      let lbl =
+        if f < 0.99: formatFps(f) & " fps (1 frame / 5s)"
+        elif abs(f - 1.0) < 0.01: "1 fps (Default)"
+        else: formatFps(f) & " fps"
+      let isCur = abs(app.cfg.fps - f) < 0.05
+      addItem(hFpsSub, MenuFpsBase + uint64(i), lbl, isCur)
+    let fpsTitle = "Broadcast FPS: " & formatFps(app.cfg.fps) & " fps"
+    let fpsW = toWide(fpsTitle)
+    discard AppendMenuW(hMenu, MF_POPUP or MF_STRING, cast[uint64](hFpsSub), addr fpsW[0])
+
+  addItem(hMenu, MenuControl, "Desktop Control (Click / Type)", ctrlOn)
+  addItem(hMenu, MenuIdleSpeak, "Idle Screen Commentary", idleOn)
+
+  # Microphone submenu directly above the Watch monitor separator & list
+  let hMicSub = CreatePopupMenu()
+  if hMicSub != nil:
+    let curDevId = app.client.audioIn.getDeviceId()
+    let defLbl = if app.mics.len > 0: "System Default (" & app.mics[0].name & ")" else: "System Default"
+    addItem(hMicSub, MenuMicDefault, defLbl, curDevId == WAVE_MAPPER)
+    if app.mics.len > 0:
+      discard AppendMenuW(hMicSub, MF_SEPARATOR, 0, nil)
+      for i, m in app.mics:
+        addItem(hMicSub, MenuMicBase + uint64(i), m.name, curDevId == m.id)
+    let curMicLabel = "Microphone: " & app.client.audioIn.getCurrentMicName(app.mics)
+    let curMicW = toWide(curMicLabel)
+    discard AppendMenuW(hMenu, MF_POPUP or MF_STRING, cast[uint64](hMicSub), addr curMicW[0])
+
+  discard AppendMenuW(hMenu, MF_SEPARATOR, 0, nil)
+  for i, m in app.monitors:
+    let primaryTag = if m.isPrimary: " [Primary]" else: ""
+    let label = "Watch: " & m.displayName & " (" & $m.bounds.width & "x" & $m.bounds.height & ")" & primaryTag
+    addItem(hMenu, MenuWatchMonBase + uint64(i), label, m.name == app.watchMonitor.name)
+
+  # Billing submenu (tokens, USD, INR — refreshed when right-click opens)
+  discard AppendMenuW(hMenu, MF_SEPARATOR, 0, nil)
+  let hBillSub = CreatePopupMenu()
+  if hBillSub != nil:
+    let snap = app.billingSnapshot
+    let acctDisp =
+      if app.cfg.backend == "apikey": "Mode: Gemini API Key"
+      elif app.cfg.billingAccountName.len > 0: "Account: " & app.cfg.billingAccountName & " (" & app.cfg.billingAccountId & ")"
+      elif app.cfg.billingAccountId.len > 0: "Account: " & app.cfg.billingAccountId
+      else: "Account: Not configured"
+    addItem(hBillSub, 0, acctDisp, disabled = true)
+    addItem(hBillSub, 0, "Tokens: " & $snap.totalTokens & "  (In: " & $snap.inputTokens & " / Out: " & $snap.outputTokens & ")", disabled = true)
+    addItem(hBillSub, 0, "Est. Cost: " & formatUsd(snap.usd) & "  |  " & formatInr(snap.inr), disabled = true)
+    addItem(hBillSub, 0, "Rate: $" & formatFloat(app.cfg.inputUsdPer1M, ffDecimal, 2) & "/1M in, $" &
+      formatFloat(app.cfg.outputUsdPer1M, ffDecimal, 2) & "/1M out (₹" &
+      formatFloat(app.cfg.usdToInr, ffDecimal, 0) & "/$)", disabled = true)
+    discard AppendMenuW(hBillSub, MF_SEPARATOR, 0, nil)
+    addItem(hBillSub, MenuChangeBilling, "Change Billing Account / Setup...")
+    addItem(hBillSub, MenuToggleUsageBadge, "Show Usage Beside Mic", app.showUsageBadge)
+    addItem(hBillSub, MenuResetUsage, "Reset Session Usage")
+    let billTitle = "Billing: " & formatCompactTokens(snap.totalTokens) & " tok | " & formatInr(snap.inr)
+    let billW = toWide(billTitle)
+    discard AppendMenuW(hMenu, MF_POPUP or MF_STRING, cast[uint64](hBillSub), addr billW[0])
+
+  discard AppendMenuW(hMenu, MF_SEPARATOR, 0, nil)
+  addItem(hMenu, MenuDrawer, "Show Activity Drawer", app.drawerOpen)
+  addItem(hMenu, MenuPin, "Always on Top", app.alwaysOnTop)
+  addItem(hMenu, MenuStop, "Emergency Stop (Ctrl+Shift+X)")
+  discard AppendMenuW(hMenu, MF_SEPARATOR, 0, nil)
+  addItem(hMenu, MenuExit, "Exit Spacefall")
+
+  var pt: POINT
+  discard GetCursorPos(addr pt)
+  discard SetForegroundWindow(app.hwnd)
+  let cmd = uint64(TrackPopupMenu(hMenu, TPM_RIGHTBUTTON or TPM_RETURNCMD or TPM_NONOTIFY, pt.x, pt.y, 0, app.hwnd, nil))
+
+  case cmd
+  of MenuConnect:
+    app.toggleConnect()
+  of MenuMic:
+    let nextMuted = not app.client.audioIn.isMuted()
+    app.client.audioIn.setMuted(nextMuted)
+    app.appendLog(lkSystem, if nextMuted: "Mic muted" else: "Mic live")
+  of MenuVision:
+    let nextVis = not app.client.visionOn.load()
+    app.client.visionOn.store(nextVis)
+    app.appendLog(lkSystem, if nextVis: "Screen vision ON" else: "Screen vision OFF")
+  of MenuControl:
+    if ctrlOn:
+      app.client.autoState.enabled.store(false)
+      app.appendLog(lkSystem, "Desktop control paused (View-Only)")
+    else:
+      app.client.resumeControl()
+  of MenuIdleSpeak:
+    let nextIdle = not app.client.idleNarrationOn.load()
+    app.client.idleNarrationOn.store(nextIdle)
+    app.appendLog(lkSystem, if nextIdle: "Idle screen commentary ON" else: "Idle screen commentary OFF")
+  of MenuMicDefault:
+    app.client.audioIn.selectDevice(WAVE_MAPPER)
+    app.appendLog(lkSystem, "Mic switched to " & app.client.audioIn.getCurrentMicName(app.mics))
+  of MenuChangeBilling:
+    app.openAccountSettings()
+  of MenuToggleUsageBadge:
+    app.showUsageBadge = not app.showUsageBadge
+    app.cfg.showUsageBesideMic = app.showUsageBadge
+    saveConfig(app.cfg)
+    app.refreshBillingSnapshot()
+    var rc: RECT
+    discard GetClientRect(app.hwnd, addr rc)
+    app.updateLayout(rc.width, rc.height)
+  of MenuResetUsage:
+    app.client.resetUsage()
+    app.refreshBillingSnapshot()
+    app.appendLog(lkSystem, "Session billing usage reset.")
+  of MenuDrawer:
+    app.toggleDrawer()
+  of MenuPin:
+    app.alwaysOnTop = not app.alwaysOnTop
+    let insertAfter = if app.alwaysOnTop: HWND_TOPMOST else: HWND_NOTOPMOST
+    discard SetWindowPos(app.hwnd, insertAfter, 0, 0, 0, 0, SWP_NOMOVE or SWP_NOSIZE or SWP_NOACTIVATE)
+  of MenuStop:
+    app.client.emergencyStop()
+  of MenuExit:
+    discard PostMessageW(app.hwnd, WM_CLOSE, 0, 0)
+  else:
+    if cmd >= MenuWatchMonBase and cmd < MenuWatchMonBase + uint64(app.monitors.len):
+      app.selectWatchMonitor(int(cmd - MenuWatchMonBase))
+    elif cmd >= MenuMicBase and cmd < MenuMicBase + uint64(app.mics.len):
+      let chosen = app.mics[int(cmd - MenuMicBase)]
+      app.client.audioIn.selectDevice(chosen.id)
+      app.appendLog(lkSystem, "Mic switched to " & chosen.name)
+    elif cmd >= MenuFpsBase and cmd < MenuFpsBase + uint64(FpsPresets.len):
+      let chosenFps = FpsPresets[int(cmd - MenuFpsBase)]
+      app.cfg.fps = chosenFps
+      app.client.setFps(chosenFps)
+      saveConfig(app.cfg)
+      app.appendLog(lkSystem, "Broadcast FPS set to " & formatFps(chosenFps) & " fps")
+
+  discard InvalidateRect(app.hwnd, nil, 0)
+  if app.hEdit != nil:
+    discard InvalidateRect(app.hEdit, nil, 1)
+
+# ---- Main Window Procedure ----
+
+proc wndProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM): LRESULT {.stdcall.} =
+  if gApp == nil:
+    return DefWindowProcW(hwnd, msg, wParam, lParam)
+
+  case msg
+  of WM_ERASEBKGND:
+    return 1
+
+  of WM_SIZE:
+    var rc: RECT
+    discard GetClientRect(hwnd, addr rc)
+    gApp.updateLayout(rc.width, rc.height)
+    discard InvalidateRect(hwnd, nil, 0)
+    return 0
+
+  of WM_NCHITTEST:
+    let sx = int32(int16(lParam and 0xFFFF))
+    let sy = int32(int16((lParam shr 16) and 0xFFFF))
+    var pt = POINT(x: sx, y: sy)
+    discard ScreenToClient(hwnd, addr pt)
+    if ptInRect(gApp.iconRect, pt.x, pt.y) or ptInRect(gApp.micRect, pt.x, pt.y):
+      return HTCLIENT
+    # Outer padding & bar frame drag the chromeless window seamlessly
+    return HTCAPTION
+
+  of WM_MOUSEMOVE:
+    let mx = int32(int16(lParam and 0xFFFF))
+    let my = int32(int16((lParam shr 16) and 0xFFFF))
+    if gApp.draggingIcon:
+      if abs(mx - gApp.dragStartPt.x) > 4 or abs(my - gApp.dragStartPt.y) > 4:
+        gApp.draggingIcon = false
+        DragWindowMove(hwnd)
+        return 0
+    let hit =
+      if ptInRect(gApp.iconRect, mx, my): hzIcon
+      elif ptInRect(gApp.micRect, mx, my): hzMic
+      else: hzNone
+    if hit != gApp.hovered:
+      gApp.hovered = hit
+      discard InvalidateRect(hwnd, nil, 0)
+    discard SetCursor(LoadCursorW(nil, if hit != hzNone: IDC_HAND else: IDC_ARROW))
+    return 0
+
+  of WM_LBUTTONDOWN:
+    let mx = int32(int16(lParam and 0xFFFF))
+    let my = int32(int16((lParam shr 16) and 0xFFFF))
+    if ptInRect(gApp.iconRect, mx, my):
+      gApp.draggingIcon = true
+      gApp.dragStartPt = POINT(x: mx, y: my)
+      return 0
+    elif ptInRect(gApp.micRect, mx, my):
+      if gApp.client.running.load():
+        let nextMuted = not gApp.client.audioIn.isMuted()
+        gApp.client.audioIn.setMuted(nextMuted)
+        gApp.appendLog(lkSystem, if nextMuted: "Mic muted" else: "Mic live")
+      else:
+        gApp.client.audioIn.setMuted(false)
+        gApp.startConnect()
+      discard InvalidateRect(hwnd, nil, 0)
+      if gApp.hEdit != nil:
+        discard InvalidateRect(gApp.hEdit, nil, 1)
+      return 0
+    return 0
+
+  of WM_LBUTTONUP:
+    if gApp.draggingIcon:
+      gApp.draggingIcon = false
+      gApp.toggleConnect()
+      return 0
+    return 0
+
+  of WM_LBUTTONDBLCLK:
+    let mx = int32(int16(lParam and 0xFFFF))
+    let my = int32(int16((lParam shr 16) and 0xFFFF))
+    if ptInRect(gApp.iconRect, mx, my):
+      gApp.draggingIcon = false
+      gApp.toggleDrawer()
+      return 0
+    return 0
+
+  of WM_RBUTTONUP:
+    gApp.showContextMenu()
+    return 0
+
+  of WM_CTLCOLOREDIT:
+    let editDc = cast[HDC](wParam)
+    discard SetTextColor(editDc, RGB(240, 245, 255))
+    discard SetBkColor(editDc, RGB(14, 18, 28))
+    return cast[LRESULT](gApp.hEditBrush)
+
+  of WM_TIMER:
+    if wParam == TimerAnimId:
+      gApp.animPhase += 0.11'f32
+      if gApp.animPhase > 6.28318'f32:
+        gApp.animPhase -= 6.28318'f32
+      if gApp.client != nil and gApp.client.running.load() and
+         gApp.client.autoState.enabled.load() and not gApp.client.autoState.emergencyStopped.load():
+        if (GetAsyncKeyState(INT(VK_ESCAPE)) and 0x8000'i16) != 0 and gApp.client.getState() == lsActing:
+          gApp.client.emergencyStop()
+      if gApp.monitorNoticeText.len > 0 and uiNowMs() >= gApp.monitorNoticeUntilMs:
+        gApp.monitorNoticeText = ""
+        if gApp.hEdit != nil and GetWindowTextLengthW(gApp.hEdit) == 0:
+          discard InvalidateRect(gApp.hEdit, nil, 1)
+      discard InvalidateRect(hwnd, nil, 0)
+    elif wParam == TimerBillingId:
+      gApp.refreshBillingSnapshot()
+      if gApp.showUsageBadge:
+        discard InvalidateRect(hwnd, nil, 0)
+    return 0
+
+  of WM_HOTKEY:
+    if int32(wParam) == HotkeyStopId:
+      gApp.client.emergencyStop()
+    elif int32(wParam) == HotkeyMicId:
+      if gApp.client.running.load():
+        let nextMuted = not gApp.client.audioIn.isMuted()
+        gApp.client.audioIn.setMuted(nextMuted)
+      else:
+        gApp.startConnect()
+    elif int32(wParam) == HotkeyMonId:
+      gApp.switchWatchMonitor()
+    discard InvalidateRect(hwnd, nil, 0)
+    return 0
+
+  of WM_KEYDOWN:
+    if wParam == uint64(VK_ESCAPE):
+      gApp.client.emergencyStop()
+    return 0
+
+  of WM_APP_UPDATE:
+    discard InvalidateRect(hwnd, nil, 0)
+    if gApp.hEdit != nil and GetWindowTextLengthW(gApp.hEdit) == 0:
+      discard InvalidateRect(gApp.hEdit, nil, 1)
+    return 0
+
+  of WM_APP_ONBOARD:
+    gApp.openAccountSettings()
+    return 0
+
+  of WM_PAINT:
+    var ps: PAINTSTRUCT
+    let hdc = BeginPaint(hwnd, addr ps)
+    var rc: RECT
+    discard GetClientRect(hwnd, addr rc)
+    gApp.paintWindow(hdc, rc.width, rc.height)
+    discard EndPaint(hwnd, addr ps)
+    return 0
+
+  of WM_CLOSE:
+    discard KillTimer(hwnd, TimerAnimId)
+    discard KillTimer(hwnd, TimerBillingId)
+    discard UnregisterHotKey(hwnd, HotkeyStopId)
+    discard UnregisterHotKey(hwnd, HotkeyMicId)
+    discard UnregisterHotKey(hwnd, HotkeyMonId)
+    if gApp.hOverlay != nil:
+      discard KillTimer(gApp.hOverlay, TimerOverlayId)
+      discard DestroyWindow(gApp.hOverlay)
+      gApp.hOverlay = nil
+    if gApp.client != nil:
+      gApp.client.disconnect()
+    if gApp.connectThreadActive:
+      joinThread(gApp.connectThread)
+      gApp.connectThreadActive = false
+    if gApp.authInitActive:
+      joinThread(gApp.authInitThread)
+      gApp.authInitActive = false
+    discard DestroyWindow(hwnd)
+    return 0
+
+  of WM_DESTROY:
+    PostQuitMessage(0)
+    return 0
+
+  else:
+    return DefWindowProcW(hwnd, msg, wParam, lParam)
+
+# ---- Entrypoint Runner ----
+
+proc runSpacefallUi*() =
+  discard SetProcessDPIAware()
+
+  let app = AppUi()
+  gApp = app
+  initLock(app.logLock)
+  initLock(app.authLock)
+  app.connecting.store(false)
+
+  # Start GDI+
+  var gpIn = GdiplusStartupInput(GdiplusVersion: 1)
+  discard GdiplusStartup(addr app.gpToken, addr gpIn, nil)
+  defer:
+    if app.gpToken != 0:
+      GdiplusShutdown(app.gpToken)
+
+  app.cfg = loadConfig()
+  app.auth.gcloudBin = findGCloudBin()
+  app.alwaysOnTop = app.cfg.alwaysOnTop
+  app.showUsageBadge = app.cfg.showUsageBesideMic
+
+  # Discover monitors: Place single-bar HUD on Monitor 2, watch Primary Monitor by default
+  app.monitors = enumerateMonitors()
+  app.hudMonitor = getSecondaryMonitor(app.monitors)
+  if app.cfg.watchMonitor == "secondary":
+    app.watchMonitor = getSecondaryMonitor(app.monitors)
+  else:
+    app.watchMonitor = getPrimaryMonitor(app.monitors)
+
+  let onLogCb: UiNotifyCallback = proc(kind: LogKind, msg: string) {.gcsafe.} =
+    app.appendLog(kind, msg)
+  app.client = newGeminiLiveClient(app.cfg, app.auth, app.watchMonitor.bounds, onLogCb)
+
+  # Synthesize native Win32 Spacefall icon
+  app.hAppIcon = createAppWindowIcon()
+
+  # Register chromeless Win32 window class
+  let hInst = GetModuleHandleW(nil)
+  let classW = toWide(WindowClassName)
+  var wc: WNDCLASSEXW
+  zeroMem(addr wc, sizeof(wc))
+  wc.cbSize = UINT(sizeof(WNDCLASSEXW))
+  wc.style = CS_HREDRAW or CS_VREDRAW or CS_DBLCLKS
+  wc.lpfnWndProc = wndProc
+  wc.hInstance = hInst
+  wc.hIcon = app.hAppIcon
+  wc.hIconSm = app.hAppIcon
+  wc.hCursor = LoadCursorW(nil, IDC_ARROW)
+  wc.lpszClassName = addr classW[0]
+  discard RegisterClassExW(addr wc)
+
+  # Register click-through marching-ants monitor highlight overlay class
+  let overlayClsW = toWide(OverlayClassName)
+  var owc: WNDCLASSEXW
+  zeroMem(addr owc, sizeof(owc))
+  owc.cbSize = UINT(sizeof(WNDCLASSEXW))
+  owc.style = CS_HREDRAW or CS_VREDRAW
+  owc.lpfnWndProc = overlayWndProc
+  owc.hInstance = hInst
+  owc.lpszClassName = addr overlayClsW[0]
+  discard RegisterClassExW(addr owc)
+
+  # Place minimal single-bar HUD cleanly at top-center of the second monitor
+  let work = app.hudMonitor.workArea
+  let winX = work.left + (work.width - BarWidth) div 2
+  let winY = work.top + 28
+  let initMonName = app.watchMonitorFullName()
+  let titleW = toWide("Spacefall — " & initMonName & " (" & app.watchMonitor.name & ")")
+
+  let exStyle = WS_EX_APPWINDOW or WS_EX_LAYERED or (if app.alwaysOnTop: WS_EX_TOPMOST else: 0'u32)
+  app.hwnd = CreateWindowExW(
+    exStyle,
+    addr classW[0],
+    addr titleW[0],
+    WS_POPUP or WS_CLIPCHILDREN or WS_VISIBLE,
+    winX, winY, BarWidth, BarHeight,
+    nil, nil, hInst, nil
+  )
+  if app.hwnd == nil:
+    return
+
+  if app.hAppIcon != nil:
+    discard SendMessageW(app.hwnd, WM_SETICON, ICON_SMALL, cast[LPARAM](app.hAppIcon))
+    discard SendMessageW(app.hwnd, WM_SETICON, ICON_BIG, cast[LPARAM](app.hAppIcon))
+
+  # Obsidian translucency + Win11 rounded pill corners + dark rim
+  discard SetLayeredWindowAttributes(app.hwnd, 0, app.cfg.windowAlpha, LWA_ALPHA)
+  var darkMode: BOOL = 1
+  discard DwmSetWindowAttribute(app.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, addr darkMode, DWORD(sizeof(darkMode)))
+  var cornerPref: DWORD = DWMWCP_ROUND
+  discard DwmSetWindowAttribute(app.hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, addr cornerPref, DWORD(sizeof(cornerPref)))
+  var borderCol: COLORREF = RGB(48, 60, 88)
+  discard DwmSetWindowAttribute(app.hwnd, DWMWA_BORDER_COLOR, addr borderCol, DWORD(sizeof(borderCol)))
+
+  # Seamless borderless textbox in the middle of the single bar
+  let editClassW = toWide("EDIT")
+  let emptyW = toWide("")
+  app.hEdit = CreateWindowExW(
+    0,
+    addr editClassW[0],
+    addr emptyW[0],
+    WS_CHILD or WS_VISIBLE or WS_TABSTOP or ES_LEFT or ES_AUTOHSCROLL,
+    56, 16, BarWidth - 112, 24,
+    app.hwnd, cast[HMENU](EditInputId), hInst, nil
+  )
+  let fontW = toWide("Segoe UI")
+  app.hEditFont = CreateFontW(-17, 0, 0, 0, FW_NORMAL, 0, 0, 0,
+    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, addr fontW[0])
+  app.hEditBrush = CreateSolidBrush(RGB(14, 18, 28))
+  if app.hEdit != nil:
+    discard SendMessageW(app.hEdit, WM_SETFONT, cast[WPARAM](app.hEditFont), 1)
+    app.origEditProc = cast[WNDPROC](SetWindowLongPtrW(app.hEdit, GWLP_WNDPROC, cast[int64](editSubclassProc)))
+
+  # Global hotkeys: Ctrl+Shift+X = Stop, Ctrl+Alt+Space = Mic, Ctrl+Alt+M = Switch Monitor
+  discard RegisterHotKey(app.hwnd, HotkeyStopId, MOD_CONTROL or MOD_SHIFT or MOD_NOREPEAT, uint32('X'))
+  discard RegisterHotKey(app.hwnd, HotkeyMicId, MOD_CONTROL or MOD_ALT or MOD_NOREPEAT, uint32(VK_SPACE))
+  discard RegisterHotKey(app.hwnd, HotkeyMonId, MOD_CONTROL or MOD_ALT or MOD_NOREPEAT, uint32('M'))
+
+  var rc: RECT
+  discard GetClientRect(app.hwnd, addr rc)
+  app.updateLayout(rc.width, rc.height)
+
+  discard ShowWindow(app.hwnd, SW_SHOW)
+  discard UpdateWindow(app.hwnd)
+  discard SetTimer(app.hwnd, TimerAnimId, 33, nil)
+  discard SetTimer(app.hwnd, TimerBillingId, 60000, nil) # Refresh billing snapshot every 60s
+
+  createThread(app.authInitThread, authInitWorker, app)
+  app.authInitActive = true
+
+  # Launch Setup / Billing Account dialog automatically only when no billing account / API key is configured
+  if app.cfg.needsOnboarding():
+    discard PostMessageW(app.hwnd, WM_APP_ONBOARD, 0, 0)
+
+  var msg: MSG
+  while GetMessageW(addr msg, nil, 0, 0) > 0:
+    discard TranslateMessage(addr msg)
+    discard DispatchMessageW(addr msg)
+
+  if app.hEditFont != nil:
+    discard DeleteObject(app.hEditFont)
+  if app.hEditBrush != nil:
+    discard DeleteObject(app.hEditBrush)
+  if app.hAppIcon != nil:
+    discard DestroyIcon(app.hAppIcon)
